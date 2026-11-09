@@ -29,3 +29,7 @@ src/snkit/_version.py
 *.shx
 *.cpg
 tmp.*
+__init__.py
+
+# compiled kernel build output
+kernel/target
