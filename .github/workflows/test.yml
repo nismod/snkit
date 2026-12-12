@@ -16,10 +16,12 @@ jobs:
         include:
           - python-version: "3.9"
             extras: dev,networkx,igraph
+            runner: ubuntu-24.04
           - python-version: "3.12"
             extras: dev,docs,networkx,igraph
+            runner: ubuntu-latest
 
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
 
     steps:
       - name: Checkout repository
