@@ -180,16 +180,26 @@ def _graph_network():
     return snkit.Network(nodes, edges)
 
 
-def test_to_networkx_directed_with_custom_weight():
-    graph = network.to_networkx(_graph_network(), directed=True, weight_col="cost")
+@pytest.mark.parametrize("as_arrays", [False, True])
+def test_to_networkx_directed_with_custom_weight(as_arrays):
+    net = _graph_network()
+    if as_arrays:
+        net = snkit.to_arrays(net)
+    graph = network.to_networkx(net, directed=True, weight_col="cost")
 
     assert graph.is_directed()
+    assert graph.nodes["b"]["pos"] == (0, 2)
     assert graph["a"]["b"][0]["weight"] == 7
+    assert network.to_networkx(net)["a"]["b"]["weight"] == 2.0
 
 
-def test_to_igraph_variants():
-    default = network.to_igraph(_graph_network())
-    weighted = network.to_igraph(_graph_network(), directed=True, weight_col="cost")
+@pytest.mark.parametrize("as_arrays", [False, True])
+def test_to_igraph_variants(as_arrays):
+    net = _graph_network()
+    if as_arrays:
+        net = snkit.to_arrays(net)
+    default = network.to_igraph(net)
+    weighted = network.to_igraph(net, directed=True, weight_col="cost")
 
     assert default.vs["name"] == ["a", "b"]
     assert default.vs["x"] == [0.0, 0.0]
@@ -305,3 +315,34 @@ def test_add_topology_and_endpoints_on_empty_network():
     assert len(network.add_endpoints(empty).nodes) == 0
     assert len(network.split_edges_at_nodes(empty).edges) == 0
     assert len(network.split_edges_at_intersections(empty).edges) == 0
+
+
+def test_add_topology_keeps_node_ids_aligned_after_skipping_unusable_nodes():
+    nodes = GeoDataFrame(
+        {"name": ["missing", "a", "empty", "nonfinite", "b"]},
+        geometry=[None, Point(0, 0), Point(), Point(float("inf"), 0), Point(1, 0)],
+        index=[10, 12, 15, 17, 20],
+    )
+    edges = GeoDataFrame(geometry=[LineString([(0, 0), (1, 0)])], index=[7])
+
+    result = network.add_topology(snkit.Network(nodes, edges), id_col="name")
+
+    assert result.edges.index.tolist() == [7]
+    assert result.edges[["from_id", "to_id"]].values.tolist() == [["a", "b"]]
+    assert "from_id" not in edges
+
+
+def test_add_topology_requires_usable_nodes():
+    net = _graph_network()
+    net.nodes.geometry = [None, Point()]
+
+    with pytest.raises(ValueError, match="at least one node with finite point coordinates"):
+        network.add_topology(net)
+
+
+def test_add_topology_rejects_unusable_endpoints():
+    net = _graph_network()
+    net.edges.geometry = [LineString()]
+
+    with pytest.raises(ValueError, match="LineString edges with finite endpoints"):
+        network.add_topology(net)

@@ -180,6 +180,11 @@ network = snkit.link_nodes_to_edges(network)          # connect the depot to the
 | work with several networks | `combine`, `stitch`, `union`, `intersection`, `difference` |
 | work at scale | `to_arrays`, `ArrayNetwork`, `snkit.io.read`, `read_network`, `build_network` |
 
+Use `snkit.stitch()` to join networks made with the constructors above. For existing
+GeoPandas point and line tables, `snkit.network.merge_networks()` joins nodes at
+exactly shared locations and preserves parallel edges. Both functions refresh
+existing component labels after joining.
+
 These functions, and the older ones in `snkit.network`, run on a kernel written in Rust
 that works on plain arrays and is compiled into the package ([`kernel/`](kernel/README.md)).
 
@@ -203,7 +208,8 @@ part = built.read(bbox=(430000, 420000, 440000, 430000))   # one area, into memo
 ```
 
 The source can be GeoParquet, any format GDAL reads, or the result of a query in an engine
-such as SedonaDB or DuckDB.
+such as SedonaDB or DuckDB. Use a separate output directory when labeling components
+or merging nearby nodes in an existing on-disk network.
 
 Each function's documentation has a small example. The
 [design document](docs/source/design.md) explains the ideas, with a worked example of every

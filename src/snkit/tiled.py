@@ -34,6 +34,7 @@ import shutil
 import tempfile
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -49,6 +50,55 @@ from snkit.core import FROM, ID, RESERVED, TO, Lines, _distinct, _edge_ends, _re
 from snkit.match import crossing_events
 
 ROW = "__row"
+_NETWORK_FILES = ("nodes.parquet", "edges.parquet")
+
+
+def _check_destination(destination: Path, *sources: Path) -> None:
+    for name in _NETWORK_FILES:
+        output = destination / name
+        for source in sources:
+            if output.resolve() == source.resolve() or (
+                output.exists() and source.exists() and output.samefile(source)
+            ):
+                raise ValueError(f"output file {output} overlaps an input file; choose a different destination")
+
+
+@contextmanager
+def _stage_network(destination: Path) -> Iterator[Path]:
+    """Finish writing both Parquet files before replacing either destination file."""
+    destination.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".snkit-output-", dir=destination) as folder:
+        staging = Path(folder)
+        yield staging
+
+        lock = destination / ".snkit-publish"
+        lock.mkdir()
+        installed = []
+        try:
+            for name in _NETWORK_FILES:
+                output = destination / name
+                if output.is_dir():
+                    raise IsADirectoryError(output)
+                if output.exists() or output.is_symlink():
+                    output.replace(lock / name)
+            for name in _NETWORK_FILES:
+                (staging / name).replace(destination / name)
+                installed.append(name)
+        except BaseException:
+            for name in _NETWORK_FILES:
+                previous = lock / name
+                if previous.exists() or previous.is_symlink():
+                    previous.replace(destination / name)
+                elif name in installed:
+                    (destination / name).unlink()
+            raise
+        else:
+            for name in _NETWORK_FILES:
+                (lock / name).unlink(missing_ok=True)
+        finally:
+            # If restoring a file failed, keep its backup available for recovery.
+            if not any(lock.iterdir()):
+                lock.rmdir()
 
 
 class Tiling:
@@ -130,10 +180,10 @@ class Built:
             return sio.read_network(self.nodes, self.edges)
         edges = pa.table(sio.read_parquet(self.edges, bbox))
         wanted = pa.array(np.union1d(edges[FROM].to_numpy(), edges[TO].to_numpy()))
-        file = pq.ParquetFile(self.nodes)
-        groups = [file.read_row_group(g) for g in range(file.metadata.num_row_groups)]
-        nodes = pa.concat_tables([g.filter(pc.is_in(g[ID], value_set=wanted)) for g in groups])
-        return sio.read_network(nodes.cast(file.schema_arrow), edges)
+        with pq.ParquetFile(self.nodes) as file:
+            selected = (batch.filter(pc.is_in(batch[ID], value_set=wanted)) for batch in file.iter_batches())
+            nodes = pa.RecordBatchReader.from_batches(file.schema_arrow, selected)
+            return sio.read_network(nodes, edges)
 
 
 def _sorted_in_space(groups: pd.DataFrame) -> bool:
@@ -228,10 +278,13 @@ def _normalise(batch: Any, name: str, invalid: str, first_row: int) -> Tuple[Any
     table = pa.Table.from_batches([batch])
     coords, offsets, row, bad, rows = _native.read_geometry(table.select([name]), "lines", name)
     _refuse(len(bad), "lines", invalid)
-    attributes = sio.plain(table.drop_columns([name] + sio._covering(table.schema, name))).take(pa.array(row))
+    numbers = pa.array(np.arange(first_row, first_row + len(row), dtype=np.int64))
+    attributes = table.drop_columns([name] + sio._covering(table.schema, name))
+    if not attributes.column_names:
+        return pa.table({ROW: numbers}), coords, offsets
+    attributes = sio.plain(attributes).take(pa.array(row))
     clash = {c: f"{c}_original" for c in attributes.column_names if c in RESERVED or c in (ROW, GEOM)}
     attributes = attributes.rename_columns([clash.get(c, c) for c in attributes.column_names])
-    numbers = pa.array(np.arange(first_row, first_row + len(row), dtype=np.int64))
     return attributes.append_column(ROW, numbers), coords, offsets
 
 
@@ -278,7 +331,7 @@ def _partition(batches: Iterator[Tuple[Any, Any, Any]], tiling: Tiling, scratch:
                 chosen = line[start:end]
                 table = _lines_table(rows[chosen], lines.take(chosen))
                 if kind == "own":
-                    extra = attributes.drop_columns([ROW]).take(pa.array(chosen))
+                    extra = attributes.take(pa.array(chosen)).drop_columns([ROW])
                     for column in extra.column_names:
                         table = table.append_column(extra.schema.field(column), extra[column])
                 scratch.add(kind, int(tile[start]), table)
@@ -392,7 +445,7 @@ def _cut(tile: int, scratch: _Scratch, first_node: Any) -> Optional[Any]:
             found[["x", "y"]].to_numpy(),
             found["node"].to_numpy(),
         )
-    attributes = table.drop_columns([ROW, GEOM]).take(pa.array(parent))
+    attributes = table.drop_columns([GEOM]).take(pa.array(parent)).drop_columns([ROW])
     geometry, field = sio.geometry_array(LineArray(coords, offsets), "separated")
     out = pa.table({FROM: pa.array(src.astype(np.uint64)), TO: pa.array(dst.astype(np.uint64))})
     for column in attributes.column_names:
@@ -479,7 +532,7 @@ def build_network(
         Arrow stream, such as the result of a query in SedonaDB or DuckDB.
     destination
         A directory, made if need be, to hold ``nodes.parquet`` and
-        ``edges.parquet``.
+        ``edges.parquet``. Neither output may be the source file.
     max_tile_edges
         About how many edges to work on at once: this sets the memory needed.
         The area is divided, finely where edges are dense and coarsely where
@@ -531,11 +584,11 @@ def build_network(
     import pyarrow.parquet as pq
 
     destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
-    scratch_dir = Path(tempfile.mkdtemp(prefix="snkit-", dir=workdir))
-    scratch = _Scratch(scratch_dir, limit=4 * max_tile_edges)
     is_path = isinstance(source, (str, Path))
-    try:
+    if is_path:
+        _check_destination(destination, Path(source))
+    with _stage_network(destination) as staging, tempfile.TemporaryDirectory(prefix="snkit-", dir=workdir) as folder:
+        scratch = _Scratch(Path(folder), limit=4 * max_tile_edges)
         reader = sio.read(source, layer=layer) if is_path else sio.reader(source)
         name = sio.geometry_field(reader.schema, column)
         crs = sio._crs(reader.schema, name)
@@ -589,9 +642,9 @@ def build_network(
             )
 
         node_count = edge_count = 0
-        nodes_path, edges_path = destination / "nodes.parquet", destination / "edges.parquet"
+        nodes_path, edges_path = (staging / name for name in _NETWORK_FILES)
         first_node = np.zeros(tiling.count, dtype=np.int64)
-        with _Pool(workers) as pool:
+        with _Pool(workers) as pool, ExitStack() as writers:
             writer = None
             found = pool.in_order(_find, tiling.count, tiling, scratch, split_at_crossings)
             for tile, xy in enumerate(found):
@@ -599,12 +652,9 @@ def build_network(
                 if xy is None or len(xy) == 0:
                     continue
                 table = _nodes_table(np.arange(node_count, node_count + len(xy), dtype=np.uint64), xy, crs)
-                writer = writer or pq.ParquetWriter(nodes_path, table.schema)
+                writer = writer or writers.enter_context(pq.ParquetWriter(nodes_path, table.schema))
                 writer.write_table(table)
                 node_count += len(xy)
-            if writer is not None:
-                writer.close()
-
             writer = None
             for table in pool.in_order(_cut, tiling.count, scratch, first_node):
                 if table is None:
@@ -612,24 +662,20 @@ def build_network(
                 ids = pa.array(np.arange(edge_count, edge_count + len(table), dtype=np.uint64))
                 table = table.add_column(0, ID, ids)
                 table = table.replace_schema_metadata({b"geo": sio.geo_metadata("lines", crs)})
-                writer = writer or pq.ParquetWriter(edges_path, table.schema)
+                writer = writer or writers.enter_context(pq.ParquetWriter(edges_path, table.schema))
                 writer.write_table(table.cast(writer.schema))
                 edge_count += len(table)
-            if writer is not None:
-                writer.close()
-    finally:
-        shutil.rmtree(scratch_dir, ignore_errors=True)
-    if edge_count == 0:
-        raise ValueError("the source has no lines to build a network from")
-    built = Built(nodes_path, edges_path, node_count, edge_count, tiling.count, largest)
-    if tolerance:
-        # join ends that nearly meet, as snkit.from_edges does with a tolerance
-        merged = merge_nodes(built, destination / "merging", tolerance, max_tile_edges, workdir=workdir)
-        for path in (merged.nodes, merged.edges):
-            path.replace(destination / path.name)
-        (destination / "merging").rmdir()
-        built = Built(nodes_path, edges_path, merged.node_count, merged.edge_count, tiling.count, largest)
-    return built
+        if edge_count == 0:
+            raise ValueError("the source has no lines to build a network from")
+        if tolerance:
+            # join ends that nearly meet, as snkit.from_edges does with a tolerance
+            built = Built(nodes_path, edges_path, node_count, edge_count, tiling.count, largest)
+            merged = merge_nodes(built, staging / "merging", tolerance, max_tile_edges, workdir=workdir)
+            for path in (merged.nodes, merged.edges):
+                path.replace(staging / path.name)
+            node_count, edge_count = merged.node_count, merged.edge_count
+    nodes, edges = (destination / name for name in _NETWORK_FILES)
+    return Built(nodes, edges, node_count, edge_count, tiling.count, largest)
 
 
 # ---------------------------------------------------------------------------
@@ -642,17 +688,19 @@ def open_network(network: Any) -> Built:
 
     if isinstance(network, Built):
         return network
-    nodes, edges = Path(network) / "nodes.parquet", Path(network) / "edges.parquet"
-    node_file, edge_file = pq.ParquetFile(nodes), pq.ParquetFile(edges)
-    return Built(nodes, edges, node_file.metadata.num_rows, edge_file.metadata.num_rows, node_file.num_row_groups, 0)
+    nodes, edges = (Path(network) / name for name in _NETWORK_FILES)
+    with pq.ParquetFile(nodes) as node_file, pq.ParquetFile(edges) as edge_file:
+        return Built(nodes, edges, node_file.metadata.num_rows, edge_file.metadata.num_rows, node_file.num_row_groups, 0)
 
 
 def _row_groups(path: Path) -> Iterator[Any]:
     import pyarrow.parquet as pq
 
-    file = pq.ParquetFile(path)
-    for group in range(file.num_row_groups):
-        yield file.read_row_group(group)
+    with pq.ParquetFile(path) as file:
+        if not file.num_row_groups:
+            yield file.read()
+        for group in range(file.num_row_groups):
+            yield file.read_row_group(group)
 
 
 def _rewrite(source: Path, destination: Path, change: Any) -> int:
@@ -660,13 +708,12 @@ def _rewrite(source: Path, destination: Path, change: Any) -> int:
     import pyarrow.parquet as pq
 
     writer, rows = None, 0
-    for table in _row_groups(source):
-        table = change(table)
-        writer = writer or pq.ParquetWriter(destination, table.schema)
-        writer.write_table(table)
-        rows += len(table)
-    if writer is not None:
-        writer.close()
+    with ExitStack() as writers:
+        for table in _row_groups(source):
+            table = change(table)
+            writer = writer or writers.enter_context(pq.ParquetWriter(destination, table.schema))
+            writer.write_table(table)
+            rows += len(table)
     return rows
 
 
@@ -674,8 +721,10 @@ def label_components(network: Any, destination: Any, column: str = "component") 
     """Number the connected parts of a network on disk, as :func:`snkit.label_components` does in memory.
 
     Writes new ``nodes.parquet`` and ``edges.parquet`` in ``destination`` with
-    a column added that numbers the connected part each node and edge is in,
-    from 0 in order of the lowest node id in each part.
+    a column numbering the connected part each node and edge is in, from 0
+    in order of the lowest node id in each part. It replaces an existing
+    component column of the same name. The output paths must differ from the
+    input paths.
 
     Connectivity is a property of the whole network, so this cannot be done
     tile by tile. The edges are read through once in batches, joining the
@@ -686,10 +735,12 @@ def label_components(network: Any, destination: Any, column: str = "component") 
     """
     import pyarrow as pa
 
+    if column in (*RESERVED, GEOM):
+        raise ValueError(f"{column!r} is reserved for network geometry or topology")
     built = open_network(network)
     destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
-    highest = max((int(pa.compute.max(table[ID]).as_py()) for table in _row_groups(built.nodes)), default=-1)
+    _check_destination(destination, built.nodes, built.edges)
+    highest = max((int(pa.compute.max(table[ID]).as_py()) for table in _row_groups(built.nodes) if len(table)), default=-1)
     parent = np.arange(highest + 1, dtype=np.uint32)
     for table in _row_groups(built.edges):
         _native.components_link(parent, table[FROM].to_numpy().astype(np.int64), table[TO].to_numpy().astype(np.int64))
@@ -703,15 +754,21 @@ def label_components(network: Any, destination: Any, column: str = "component") 
 
     def labelled(key: str) -> Any:
         def change(table: Any) -> Any:
-            part = number[parent[table[key].to_numpy()]]
+            part = pa.array(number[parent[table[key].to_numpy()]])
+            existing = table.schema.get_all_field_indices(column)
+            if len(existing) == 1:
+                return table.set_column(existing[0], column, part)
+            if existing:
+                table = table.select([i for i, name in enumerate(table.column_names) if name != column])
             at = table.schema.get_field_index(GEOM)
-            return table.add_column(at, column, pa.array(part))
+            return table.add_column(at, column, part)
 
         return change
 
-    nodes, edges = destination / "nodes.parquet", destination / "edges.parquet"
-    node_count = _rewrite(built.nodes, nodes, labelled(ID))
-    edge_count = _rewrite(built.edges, edges, labelled(FROM))
+    with _stage_network(destination) as staging:
+        node_count = _rewrite(built.nodes, staging / _NETWORK_FILES[0], labelled(ID))
+        edge_count = _rewrite(built.edges, staging / _NETWORK_FILES[1], labelled(FROM))
+    nodes, edges = (destination / name for name in _NETWORK_FILES)
     return Built(nodes, edges, node_count, edge_count, built.tiles, built.largest_tile)
 
 
@@ -749,6 +806,8 @@ def _near_pairs(built: Built, tolerance: float, max_tile_nodes: int, scratch: _S
         tiling = Tiling.plan(sample.xy, built.node_count, max_tile_nodes)
 
     for table in _row_groups(built.nodes):
+        if not len(table):
+            continue
         xy = _native.read_geometry(table.select([GEOM]), "points", GEOM)[0]
         ids = table[ID].to_numpy().astype(np.int64)
         row, tile = tiling.reaches(np.column_stack([xy - tolerance, xy + tolerance]))
@@ -780,6 +839,7 @@ def merge_nodes(
     other, as :func:`snkit.merge_nodes` does in memory.
 
     Writes new ``nodes.parquet`` and ``edges.parquet`` in ``destination``.
+    The output paths must differ from the input paths.
     Nodes are merged in chains. The merged node keeps the lowest id of its
     members and their attributes, and sits at their centroid, or with
     ``position="first"`` where the member with the lowest id was. Ends of edges move with their
@@ -797,7 +857,7 @@ def merge_nodes(
         raise ValueError("position must be 'centroid' or 'first'")
     built = open_network(network)
     destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
+    _check_destination(destination, built.nodes, built.edges)
     crs = sio._crs(sio.read_parquet(built.nodes).schema, GEOM)
     if tolerance and crs is not None and crs.is_geographic:
         raise ValueError("this network has a geographic CRS, so a distance would be in degrees: reproject first")
@@ -861,7 +921,8 @@ def merge_nodes(
         at = table.schema.get_field_index(GEOM)
         return table.set_column(at, table.schema.field(GEOM), geometry.cast(table.schema.field(GEOM).type))
 
-    nodes, edges = destination / "nodes.parquet", destination / "edges.parquet"
-    node_count = _rewrite(built.nodes, nodes, change_nodes)
-    edge_count = _rewrite(built.edges, edges, change_edges)
+    with _stage_network(destination) as staging:
+        node_count = _rewrite(built.nodes, staging / _NETWORK_FILES[0], change_nodes)
+        edge_count = _rewrite(built.edges, staging / _NETWORK_FILES[1], change_edges)
+    nodes, edges = (destination / name for name in _NETWORK_FILES)
     return Built(nodes, edges, node_count, edge_count, built.tiles, built.largest_tile)

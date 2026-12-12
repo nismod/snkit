@@ -58,6 +58,31 @@ def test_frame_follows_rows_through_pandas():
     assert "LINESTRING (0 0, 2 2)" in repr(edges)
 
 
+def test_filtered_frame_to_geopandas_keeps_its_geometry_and_index():
+    table = lines_table()
+    edges = snkit.to_arrays(snkit.from_edges(table)).edges.iloc[[2, 0]]
+
+    converted = edges.to_geopandas()
+
+    assert converted.index.tolist() == [2, 0]
+    assert converted.name.tolist() == ["c", "a"]
+    assert converted.geometry.tolist() == table.geometry.iloc[[2, 0]].tolist()
+    assert converted.crs == table.crs
+
+
+def test_geometry_only_frame_exports_arrow():
+    table = lines_table()
+    edges = snkit.to_arrays(snkit.from_edges(table)).edges[["geometry"]]
+
+    arrow = pa.RecordBatchReader.from_stream(edges).read_all()
+
+    assert arrow.column_names == ["geometry"]
+    assert arrow.num_rows == len(table)
+    converted = geopandas.GeoDataFrame.from_arrow(arrow)
+    assert converted.geometry.tolist() == table.geometry.tolist()
+    assert converted.crs == table.crs
+
+
 @pytest.mark.parametrize("encoding", ["WKB", "geoarrow"])
 def test_from_edges_takes_arrow_and_gives_an_array_network(encoding):
     multi = geopandas.GeoDataFrame(

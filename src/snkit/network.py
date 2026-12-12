@@ -202,9 +202,10 @@ def add_ids(
 def add_topology(network: Network, id_col: str = "id") -> Network:
     """Add or replace from_id, to_id to edges
 
-    Each end of each edge is given the id of the node nearest to it, however
-    far away that is. See :func:`snkit.from_nodes_and_edges` for a version
-    that only attaches ends to nodes within a tolerance.
+    Each end of each edge is given the id of the nearest node with finite
+    point coordinates, however far away that is. See
+    :func:`snkit.from_nodes_and_edges` for a version that only attaches ends
+    to nodes within a tolerance.
     """
     edges = network.edges.copy()
     if len(edges) == 0:
@@ -214,8 +215,22 @@ def add_topology(network: Network, id_col: str = "id") -> Network:
 
     from snkit import _kernel as K
 
-    ends = _line_ends(_geoms(edges))
-    ids = network.nodes[id_col].to_numpy()[K.nearest_points(ends, shapely.get_coordinates(_geoms(network.nodes)))]
+    points = _geoms(network.nodes)
+    xy, node_rows = shapely.get_coordinates(points, return_index=True)
+    valid = (shapely.get_type_id(points)[node_rows] == shapely.GeometryType.POINT) & np.isfinite(xy).all(axis=1)
+    if not valid.any():
+        raise ValueError("add_topology requires at least one node with finite point coordinates")
+
+    lines = _geoms(edges)
+    endpoints = np.column_stack([shapely.get_point(lines, 0), shapely.get_point(lines, -1)]).ravel()
+    ends = shapely.get_coordinates(endpoints)
+    if len(ends) != 2 * len(edges) or not np.isfinite(ends).all():
+        raise ValueError("add_topology requires LineString edges with finite endpoints")
+
+    nearest = K.nearest_points(ends, xy[valid])
+    if (nearest < 0).any():
+        raise ValueError("add_topology could not locate a node for every edge endpoint")
+    ids = network.nodes[id_col].to_numpy()[node_rows[valid][nearest]]
     edges["from_id"] = ids[0::2]
     edges["to_id"] = ids[1::2]
     return Network(nodes=network.nodes, edges=edges)
@@ -908,6 +923,23 @@ def set_precision(geom: Geometry, precision: int) -> Geometry:
     return shape(geom_mapping)
 
 
+def _graph_coordinates_and_weights(network: Network, weight_col: Optional[str]) -> Tuple[Any, Any, Any]:
+    from snkit.arrays import is_arrays, lines_of, points_of
+
+    if is_arrays(network):
+        x, y = points_of(network.nodes).xy.T
+        if weight_col is None:
+            from snkit import _kernel as K
+
+            lines = lines_of(network.edges)
+            return x, y, K.line_measures(lines.coords, lines.offsets)[2]
+    else:
+        x, y = network.nodes.geometry.x, network.nodes.geometry.y
+        if weight_col is None:
+            return x, y, network.edges.geometry.length
+    return x, y, network.edges[weight_col]
+
+
 def to_networkx(
     network: Network, directed: bool = False, weight_col: Optional[str] = None
 ) -> Union[nx.Graph, nx.DiGraph]:
@@ -923,32 +955,10 @@ def to_networkx(
         # get nodes from network data
         G.add_nodes_from(network.nodes.id.to_list())
 
-        # add nodal positions from geom
-        for node_id, x, y in zip(
-            network.nodes.id, network.nodes.geometry.x, network.nodes.geometry.y
-        ):
-            G.nodes[node_id]["pos"] = (x, y)
-
-        # get edges from network data
-        if weight_col is None:
-            # default to geometry length
-            edges_as_list = list(
-                zip(
-                    network.edges.from_id,
-                    network.edges.to_id,
-                    network.edges.geometry.length,
-                )
-            )
-        else:
-            edges_as_list = list(
-                zip(
-                    network.edges.from_id,
-                    network.edges.to_id,
-                    network.edges[weight_col],
-                )
-            )
-        # add edges to graph
-        G.add_weighted_edges_from(edges_as_list)
+        x, y, weights = _graph_coordinates_and_weights(network, weight_col)
+        for node_id, px, py in zip(network.nodes.id, x, y):
+            G.nodes[node_id]["pos"] = (px, py)
+        G.add_weighted_edges_from(zip(network.edges.from_id, network.edges.to_id, weights))
         return G
 
 
@@ -988,31 +998,22 @@ def to_igraph(
 
     # Set vertex names and positions
     g.vs["name"] = node_ids
-    g.vs["x"] = network.nodes.geometry.x.to_list()
-    g.vs["y"] = network.nodes.geometry.y.to_list()
+    x, y, weights = _graph_coordinates_and_weights(network, weight_col)
+    g.vs["x"] = x.tolist()
+    g.vs["y"] = y.tolist()
 
     # Create mapping from node ID to vertex index for edge creation
     node_id_to_idx = {node_id: idx for idx, node_id in enumerate(node_ids)}
-
-    # Prepare edges with weights
-    edge_list = []
-    weights = []
 
     edge_list = [
         (node_id_to_idx[from_id], node_id_to_idx[to_id])
         for from_id, to_id in zip(network.edges.from_id, network.edges.to_id)
     ]
-    # Get weight from specified column or use geometry length
-    if weight_col is None:
-        weights = network.edges.geometry.length.to_list()
-    else:
-        weights = network.edges[weight_col].to_list()
-
     # Add edges to graph
     g.add_edges(edge_list)
 
     # Set edge weights
-    g.es["weight"] = weights
+    g.es["weight"] = weights.tolist()
 
     return g
 
@@ -1054,9 +1055,16 @@ def merge_networks(networks: List[Network], id_col: str = "id") -> Network:
 
     Shared nodes are matched by exact geometry. Existing node ids are preserved
     where possible, but ids that would otherwise collide for distinct geometries
-    are renamed. Edge ids are preserved where possible, but renamed if they
-    would otherwise collide. If topology columns are present, edge endpoints are
-    remapped to the merged node ids.
+    are renamed. Parallel or coincident edges are kept. Edge ids are preserved
+    where possible, but renamed if they would otherwise collide. If topology
+    columns are present, edge endpoints are remapped to the merged node ids.
+
+    If either table has a `component_id` or `component` column, recompute that
+    column on both tables. Connectivity uses the remapped endpoint IDs where
+    available and exact line endpoints otherwise. A multipart edge that cannot
+    be merged into one line needs explicit endpoints before relabeling.
+    Numbering follows
+    `add_component_ids` and `snkit.label_components`, respectively.
 
     Before merging, each input network's own id_col is checked for null or
     duplicated values (warning if found), null ids are filled with an empty
@@ -1069,12 +1077,14 @@ def merge_networks(networks: List[Network], id_col: str = "id") -> Network:
         Column name used to identify nodes and edges
     """
 
+    from snkit._stitch import groups_by_key, relabel_components
+
     n = len(networks)
     if n == 0:
         warnings.warn("Merging zero networks to return empty network.")
         return Network()
     if n == 1:
-        return networks[0].copy()
+        return relabel_components(networks[0].copy(), id_col)
 
     used_node_ids: Set[Any] = set()
     used_edge_ids: Set[Any] = set()
@@ -1106,12 +1116,12 @@ def merge_networks(networks: List[Network], id_col: str = "id") -> Network:
 
         # fill nulls with a dtype-appropriate placeholder
         fill_value = 0 if pandas.api.types.is_numeric_dtype(ids) else ""
-        filled = ids.fillna(fill_value)
-
         # make ids unique within that frame
         seen: Set[Any] = set()
         unique_values = []
-        for value in filled:
+        for value, missing in zip(ids, null_mask):
+            if missing:
+                value = fill_value
             unique_value = make_unique_id(value, seen)
             seen.add(unique_value)
             unique_values.append(unique_value)
@@ -1125,7 +1135,8 @@ def merge_networks(networks: List[Network], id_col: str = "id") -> Network:
     node_geom_col = geometry_column_name(networks[0].nodes)
     any_node_has_id = any(id_col in network.nodes.columns for network in networks)
 
-    labeled_node_frames = []
+    node_frames = []
+    original_ids = []
     for network_idx, network in enumerate(networks):
         nodes = network.nodes.copy()
         if geometry_column_name(nodes) != node_geom_col:
@@ -1133,47 +1144,30 @@ def merge_networks(networks: List[Network], id_col: str = "id") -> Network:
         if any_node_has_id:
             if id_col not in nodes.columns:
                 nodes[id_col] = None
+            original_ids.extend(nodes[id_col])
             if not nodes.empty:
                 nodes[id_col] = prepare_ids(
                     nodes[id_col], f"merge_networks: nodes in network {network_idx}"
                 )
-        nodes["_source_network"] = network_idx
-        nodes["_source_id"] = nodes[id_col] if any_node_has_id else None
-        labeled_node_frames.append(nodes)
+        node_frames.append(nodes)
 
-    all_nodes = pandas.concat(labeled_node_frames, axis=0, sort=False)
-    all_nodes.reset_index(drop=True, inplace=True)
-    geom_col = node_geom_col
-
-    # Group by geometry using the same equality/hashing that
-    # drop_duplicate_geometries relies on, to assign a canonical id per
-    # shared location and record how each network's original ids map to it.
+    all_nodes = pandas.concat(node_frames, ignore_index=True, sort=False)
+    groups = groups_by_key(all_nodes.geometry.to_numpy())
+    first = np.flatnonzero(groups == np.arange(len(all_nodes)))
+    nodes = all_nodes.iloc[first].reset_index(drop=True).copy()
     node_id_map: Dict[Tuple[int, Any], Any] = {}
-    canonical_id_by_geom: Dict[Any, Any] = {}
-    for geom, group in all_nodes.groupby(geom_col, sort=False):
-        assigned_id = next(
-            (
-                original_id
-                for original_id in group["_source_id"]
-                if original_id is not None and not pandas.isna(original_id)
-            ),
-            None,
-        )
-        if assigned_id is not None:
-            assigned_id = make_unique_id(assigned_id, used_node_ids)
-            used_node_ids.add(assigned_id)
-        canonical_id_by_geom[geom] = assigned_id
-        for network_idx, original_id in zip(
-            group["_source_network"], group["_source_id"]
-        ):
-            if original_id is not None and not pandas.isna(original_id):
-                node_id_map[(network_idx, original_id)] = assigned_id
-
-    nodes = drop_duplicate_geometries(all_nodes)
-    nodes.reset_index(drop=True, inplace=True)
     if any_node_has_id:
-        nodes[id_col] = nodes[geom_col].map(canonical_id_by_geom)
-    nodes = nodes.drop(columns=["_source_network", "_source_id"])
+        canonical_ids = {}
+        for row, node_id in zip(first, nodes[id_col]):
+            canonical_id = make_unique_id(node_id, used_node_ids)
+            used_node_ids.add(canonical_id)
+            canonical_ids[row] = canonical_id
+        nodes[id_col] = list(canonical_ids.values())
+
+        sources = np.repeat(np.arange(n), [len(frame) for frame in node_frames])
+        for source, original_id, row in zip(sources, original_ids, groups):
+            if pandas.notna(original_id):
+                node_id_map.setdefault((source, original_id), canonical_ids[row])
 
     edge_geom_col = geometry_column_name(networks[0].edges)
     any_edge_has_id = any(id_col in network.edges.columns for network in networks)
@@ -1196,14 +1190,12 @@ def merge_networks(networks: List[Network], id_col: str = "id") -> Network:
                     used_edge_ids.add(unique_id)
                     renamed_ids.append(unique_id)
                 edges[id_col] = renamed_ids
-        if not edges.empty and {"from_id", "to_id"}.issubset(edges.columns):
-            edges["from_id"] = edges["from_id"].apply(
-                lambda value, idx=network_idx: node_id_map.get((idx, value), value)
-            )
-            edges["to_id"] = edges["to_id"].apply(
-                lambda value, idx=network_idx: node_id_map.get((idx, value), value)
-            )
+        if not edges.empty:
+            for column in ("from_id", "to_id"):
+                if column in edges.columns:
+                    edges[column] = edges[column].apply(
+                        lambda value, idx=network_idx: node_id_map.get((idx, value), value)
+                    )
         remapped_edge_frames.append(edges)
-    edges = concat_dedup(remapped_edge_frames)
-
-    return Network(nodes, edges)
+    edges = pandas.concat(remapped_edge_frames, ignore_index=True, sort=False)
+    return relabel_components(Network(nodes, edges), id_col)

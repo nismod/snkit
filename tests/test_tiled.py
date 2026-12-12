@@ -1,5 +1,7 @@
 """Tests of building a network tile by tile, against building it in memory"""
 
+from pathlib import Path
+
 import geopandas
 import numpy as np
 import pytest
@@ -157,6 +159,84 @@ def test_tiled_build_from_a_stream_and_from_other_formats(tmp_path):
     assert canonical(built.read()) == expected and built.read().edges.crs.to_epsg() == 27700
 
 
+def test_tiled_build_preserves_rows_of_geometry_only_input(tmp_path):
+    lines = geopandas.GeoDataFrame(
+        geometry=[LineString([(0, 0), (2, 2)]), LineString([(0, 2), (2, 0)])], crs="EPSG:27700"
+    )
+    source = tmp_path / "lines.parquet"
+    lines.to_parquet(source)
+
+    built = snkit.build_network(source, tmp_path / "built", max_tile_edges=1)
+
+    network = built.read()
+    assert (built.node_count, built.edge_count) == (5, 4)
+    assert rounded(network) == rounded(in_memory(lines))
+    assert snkit.validate(network) == []
+    outside = built.read((10, 10, 20, 20))
+    assert outside.nodes.empty and outside.edges.empty
+
+
+def test_tiled_writers_reject_overlapping_outputs(tmp_path):
+    source = tmp_path / "edges.parquet"
+    random_lines(15, count=4).to_parquet(source)
+    input_data = source.read_bytes()
+    with pytest.raises(ValueError, match="overlaps an input file"):
+        snkit.build_network(source, tmp_path)
+    assert source.read_bytes() == input_data
+
+    destination = tmp_path / "built"
+    built = snkit.build_network(source, destination, max_tile_edges=1)
+    previous = (built.nodes.read_bytes(), built.edges.read_bytes())
+    with pytest.raises(ValueError, match="overlaps an input file"):
+        snkit.tiled.label_components(built, destination)
+    with pytest.raises(ValueError, match="overlaps an input file"):
+        snkit.tiled.merge_nodes(built, destination, tolerance=0)
+    assert (built.nodes.read_bytes(), built.edges.read_bytes()) == previous
+
+
+def test_tiled_build_failure_preserves_previous_output(tmp_path, monkeypatch):
+    source = tmp_path / "lines.parquet"
+    random_lines(16, count=4).to_parquet(source)
+    destination = tmp_path / "built"
+    built = snkit.build_network(source, destination)
+    previous = (built.nodes.read_bytes(), built.edges.read_bytes())
+
+    def fail_cut(*args):
+        raise RuntimeError("failed to cut edges")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(snkit.tiled, "_cut", fail_cut)
+        with pytest.raises(RuntimeError, match="failed to cut edges"):
+            snkit.build_network(source, destination)
+    assert (built.nodes.read_bytes(), built.edges.read_bytes()) == previous
+    assert sorted(p.name for p in destination.iterdir()) == ["edges.parquet", "nodes.parquet"]
+    rebuilt = snkit.build_network(source, destination)
+    assert snkit.validate(rebuilt.read()) == []
+
+
+def test_tiled_publish_failure_restores_both_output_files(tmp_path, monkeypatch):
+    source = tmp_path / "lines.parquet"
+    random_lines(17, count=4).to_parquet(source)
+    built = snkit.build_network(source, tmp_path / "built")
+    destination = tmp_path / "labelled"
+    labelled = snkit.tiled.label_components(built, destination)
+    previous = (labelled.nodes.read_bytes(), labelled.edges.read_bytes())
+    replace = Path.replace
+
+    def fail_second_file(path, target):
+        if path.name == "edges.parquet" and path.parent.name.startswith(".snkit-output-"):
+            raise OSError("failed to install edges")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_second_file)
+        with pytest.raises(OSError, match="failed to install edges"):
+            snkit.tiled.label_components(built, destination, column="part")
+    assert (labelled.nodes.read_bytes(), labelled.edges.read_bytes()) == previous
+    assert sorted(p.name for p in destination.iterdir()) == ["edges.parquet", "nodes.parquet"]
+    assert "part" in snkit.tiled.label_components(built, destination, column="part").read().nodes
+
+
 def test_tiled_build_from_a_query(tmp_path):
     sedonadb = pytest.importorskip("sedonadb")
     lines = random_lines(8, count=500)
@@ -229,6 +309,26 @@ def test_components_of_a_network_on_disk(tmp_path):
     assert on_disk.edges.columns.tolist() == in_memory.edges.columns.tolist()
     # and still a GeoParquet file that others can read
     assert geopandas.read_parquet(labelled.edges).crs.to_epsg() == 27700
+
+
+def test_components_on_disk_replace_the_previous_labels(tmp_path):
+    source = tmp_path / "lines.parquet"
+    lines = random_lines(18, count=4)
+    lines["component"] = 20
+    lines.to_parquet(source)
+    built = snkit.build_network(source, tmp_path / "built")
+    labelled = snkit.tiled.label_components(built, tmp_path / "labelled")
+    relabelled = snkit.tiled.label_components(labelled, tmp_path / "relabelled")
+
+    for name in ("nodes", "edges"):
+        initial = pa.parquet.read_table(getattr(labelled, name))
+        result = pa.parquet.read_table(getattr(relabelled, name))
+        assert result.column_names.count("component") == 1
+        assert 20 not in result["component"].to_pylist()
+        assert result.equals(initial)
+    for name in ("id", "from_id", "to_id", "geometry"):
+        with pytest.raises(ValueError, match="reserved"):
+            snkit.tiled.label_components(built, tmp_path / "reserved", column=name)
 
 
 @pytest.mark.parametrize("position", ["centroid", "first"])

@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from snkit import _kernel as K
+from snkit._stitch import groups_by_key, relabel_components
 from snkit.core import (
     FROM,
     ID,
@@ -16,9 +17,10 @@ from snkit.core import (
     Arrays,
     _distinct,
     check_distance,
+    from_edges,
 )
 from snkit.match import edge_overlaps, node_pairs
-from snkit.arrays import GEOM, ArrayNetwork, crs_of, operation, with_geometry
+from snkit.arrays import GEOM, crs_of, operation, to_arrays, with_geometry
 from snkit.network import Network
 from snkit.operations import (
     _add_nodes,
@@ -60,7 +62,7 @@ def combine(networks: Networks, column: Optional[str] = "source") -> Network:
     """
     named = networks if isinstance(networks, dict) else dict(enumerate(networks))
     if not named:
-        return ArrayNetwork()
+        named = {0: to_arrays(from_edges([]))}
     crs = None
     node_tables, edge_tables = [], []
     node_shift = edge_shift = 0
@@ -113,13 +115,15 @@ def stitch(
     on
         Instead of matching by position, nodes from different networks with
         the same value in this column are the same node. Use ``"id"`` to
-        match on the ids the networks had before stitching.
+        match on the ids the networks had before stitching. When a value
+        occurs in more than one source, all nodes with that value are joined.
     column
         As for :func:`snkit.combine`.
 
     Notes
     -----
     A shared node takes the position and id it has in the earliest network.
+    Existing `component` and `component_id` labels are recomputed.
 
     Examples
     --------
@@ -132,41 +136,29 @@ def stitch(
     [[0, 1], [1, 3]]
     """
     named = networks if isinstance(networks, dict) else dict(enumerate(networks))
-    both = combine(named, _SIDE)
+    both = combine(named, column)
+    if both.nodes.empty:
+        return relabel_components(both, ID, source_column=column)
+
     arrays = Arrays(both)
-    side = pd.factorize(both.nodes[_SIDE])[0]
+    side = np.repeat(np.arange(len(named)), [len(network.nodes) for network in named.values()])
     if on is None:
         check_distance(both, tolerance)
         pairs = node_pairs(arrays, tolerance)
         a, b = pairs["a"].to_numpy(), pairs["b"].to_numpy()
+        cross = side[a] != side[b]
+        labels = K.components(arrays.n, a[cross], b[cross])
     else:
         if on == ID:
             key = pd.concat([n.nodes[ID] for n in named.values()], ignore_index=True)
         else:
+            if on == column:
+                raise KeyError(on)
             key = both.nodes[on]
-        table = pd.DataFrame({"key": key.to_numpy(), "node": np.arange(arrays.n)}).dropna()
-        table = table[table.duplicated("key", keep=False)]
-        first = table.drop_duplicates("key").set_index("key")["node"]
-        a, b = first.reindex(table["key"]).to_numpy(), table["node"].to_numpy()
-    cross = side[a] != side[b]
-    labels = K.components(arrays.n, a[cross], b[cross])
+        labels = groups_by_key(key.to_numpy(), side)
     take_first: Agg = {str(column): "first" for column in both.nodes.columns}
     merged, _ = _merge_groups(both, arrays, labels, "first", "move", tolerance, take_first)
-    return _rename_side(merged, column, named)
-
-
-def _rename_side(network: Network, column: Optional[str], named: Dict[Any, Network]) -> Network:
-    nodes, edges = network.nodes, network.edges
-    if column is None:
-        nodes, edges = nodes.drop(columns=_SIDE), edges.drop(columns=_SIDE)
-    else:
-        if column in nodes.columns or column in edges.columns:
-            raise ValueError(f"a column named {column!r} already exists: choose another")
-        nodes, edges = nodes.rename(columns={_SIDE: column}), edges.rename(columns={_SIDE: column})
-    return Network(
-        with_geometry(nodes, nodes[GEOM].array, crs_of(network)),
-        with_geometry(edges, edges[GEOM].array, crs_of(network)),
-    )
+    return relabel_components(merged, ID, source_column=column)
 
 
 def _overlay(a: Network, b: Network, tolerance: float, split: bool) -> Tuple[Network, Any, Any, Any]:

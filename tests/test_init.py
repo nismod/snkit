@@ -4,7 +4,7 @@ from geopandas import GeoDataFrame
 
 import pandas as pd
 from pandas.testing import assert_frame_equal
-from pytest import fixture, mark, warns
+from pytest import fixture, mark, raises, warns
 from shapely.geometry import Point, LineString, MultiPoint, MultiLineString
 
 try:
@@ -892,30 +892,113 @@ def test_merge_networks_remaps_topology_and_renames_conflicting_ids():
     assert list(merged.edges.to_id) == ["node_1", "node_1_1"]
 
 
-def test_merge_networks_preserves_component_ids():
+@mark.parametrize(
+    ("column", "isolated_label", "connected_label"),
+    [("component_id", 2, 1), ("component", 0, 1)],
+)
+def test_merge_networks_relabels_components_from_geometry(column, isolated_label, connected_label):
     a = Point((0, 0))
     b = Point((0, 2))
     c = Point((0, 1))
+    isolated = Point((5, 5))
 
     left_nodes = GeoDataFrame(
-        data={"component_id": [10, 10]}, geometry=[a, c]
+        data={column: [10, 10, 10]}, geometry=[isolated, a, c]
     )
-    left_edges = GeoDataFrame(
-        data={"component_id": [10]}, geometry=[LineString([a, c])]
-    )
-    right_nodes = GeoDataFrame(
-        data={"component_id": [20, 20]}, geometry=[c, b]
-    )
-    right_edges = GeoDataFrame(
-        data={"component_id": [20]}, geometry=[LineString([c, b])]
-    )
+    left_edges = GeoDataFrame(geometry=[LineString([a, c])])
+    right_nodes = GeoDataFrame(geometry=[c, b])
+    right_edges = GeoDataFrame(geometry=[LineString([c, b])])
 
     merged = snkit.network.merge_networks(
         [snkit.Network(left_nodes, left_edges), snkit.Network(right_nodes, right_edges)]
     )
 
-    assert list(merged.edges.component_id) == [10, 20]
-    assert list(merged.nodes.component_id) == [10, 10, 20]
+    assert merged.edges[column].tolist() == [connected_label, connected_label]
+    assert merged.nodes[column].tolist() == [isolated_label, connected_label, connected_label, connected_label]
+    assert left_nodes[column].tolist() == [10, 10, 10]
+    assert column not in left_edges
+    assert "from_id" not in merged.edges
+
+
+def test_merge_networks_relabels_remapped_topology_with_custom_ids():
+    left_nodes = GeoDataFrame(
+        {"asset_id": ["a", "b"]}, geometry=[Point(0, 0), Point(0, 1)]
+    )
+    left_edges = GeoDataFrame(
+        {"from_id": ["a"], "to_id": ["b"], "component_id": [10]},
+        geometry=[LineString([(0, 0), (0, 1)])],
+    )
+    right_nodes = GeoDataFrame(
+        {"asset_id": ["a", "b", "c"]}, geometry=[Point(0, 1), Point(0, 2), Point(0, 3)]
+    )
+    right_edges = GeoDataFrame(
+        {"from_id": ["a", None], "to_id": ["b", None], "component_id": [20, 20]},
+        geometry=[LineString([(1, 1), (1, 2)]), LineString([(0, 2), (0, 3)])],
+    )
+
+    merged = snkit.network.merge_networks(
+        [snkit.Network(left_nodes, left_edges), snkit.Network(right_nodes, right_edges)],
+        id_col="asset_id",
+    )
+
+    assert merged.edges.from_id.iloc[:2].tolist() == ["a", "b"]
+    assert merged.edges.to_id.iloc[:2].tolist() == ["b", "b_1"]
+    assert merged.edges.iloc[2][["from_id", "to_id"]].isna().all()
+    assert merged.edges.component_id.tolist() == [1, 1, 1]
+    assert merged.nodes.component_id.tolist() == [1, 1, 1, 1]
+
+
+def test_merge_one_network_relabels_edges_without_node_rows():
+    network = snkit.Network(
+        edges=GeoDataFrame(
+            {"component_id": [7, 7, 9]},
+            geometry=[
+                LineString([(0, 0), (0, 1)]),
+                LineString([(0, 1), (0, 2)]),
+                LineString([(5, 5), (5, 6)]),
+            ],
+        )
+    )
+
+    merged = snkit.network.merge_networks([network])
+
+    assert merged.edges.component_id.tolist() == [1, 1, 2]
+    assert merged.nodes.empty
+    assert network.edges.component_id.tolist() == [7, 7, 9]
+
+
+def test_merge_networks_requires_topology_for_disconnected_multipart_components():
+    nodes = GeoDataFrame(
+        {"id": ["a", "b", "c", "d"]}, geometry=[Point(x, 0) for x in (0, 1, 3, 4)]
+    )
+    edge = MultiLineString([[(0, 0), (1, 0)], [(3, 0), (4, 0)]])
+    edges = GeoDataFrame({"component_id": [9]}, geometry=[edge])
+    with raises(ValueError, match="multipart edge.*from_id and to_id"):
+        snkit.network.merge_networks([snkit.Network(nodes, edges)])
+
+    edges["from_id"], edges["to_id"] = ["a"], ["d"]
+    merged = snkit.network.merge_networks([snkit.Network(nodes, edges)])
+
+    assert merged.nodes.component_id.tolist() == [1, 2, 3, 1]
+    assert merged.edges.component_id.tolist() == [1]
+    assert merged.edges.geometry.tolist() == [edge]
+
+
+def test_merge_networks_keeps_coincident_edges_with_distinct_topology():
+    nodes = GeoDataFrame({"id": ["a", "b"]}, geometry=[Point(0, 0), Point(0, 1)])
+    line = LineString(nodes.geometry)
+    left_edges = GeoDataFrame(
+        {"id": ["e"], "from_id": ["a"], "to_id": ["b"], "route": ["north"]}, geometry=[line]
+    )
+    right_edges = GeoDataFrame(
+        {"id": ["e"], "from_id": ["b"], "to_id": ["a"], "route": ["south"]}, geometry=[line]
+    )
+
+    merged = snkit.network.merge_networks([snkit.Network(nodes, left_edges), snkit.Network(nodes, right_edges)])
+
+    assert merged.edges.id.tolist() == ["e", "e_1"]
+    assert merged.edges[["from_id", "to_id"]].values.tolist() == [["a", "b"], ["b", "a"]]
+    assert merged.edges.route.tolist() == ["north", "south"]
 
 
 def test_merge_networks_renames_conflicting_edge_ids():
@@ -949,7 +1032,9 @@ def test_merge_networks_preserves_non_identifier_column_names():
     a = Point((0, 0))
     b = Point((0, 2))
 
-    left_nodes = GeoDataFrame(data={"id": ["n0"], "pop 2020": [100]}, geometry=[a])
+    left_nodes = GeoDataFrame(
+        {"id": ["n0"], "pop 2020": [100], "_source_network": ["road"], "_source_id": ["left"]}, geometry=[a]
+    )
     right_nodes = GeoDataFrame(data={"id": ["n1"]}, geometry=[b])
 
     merged = snkit.network.merge_networks(
@@ -960,6 +1045,8 @@ def test_merge_networks_preserves_non_identifier_column_names():
     values = list(merged.nodes["pop 2020"])
     assert values[0] == 100
     assert pd.isna(values[1])
+    assert merged.nodes["_source_network"].iloc[0] == "road"
+    assert merged.nodes["_source_id"].iloc[0] == "left"
 
 
 def test_merge_networks_handles_mismatched_geometry_column_names():
@@ -1014,6 +1101,20 @@ def test_merge_networks_warns_and_renames_duplicate_ids_within_one_network():
 
     # ids are unique in the output -- no silent id_map corruption/overwrite
     assert list(merged.nodes.id) == ["n0", "n0_1", "n2"]
+
+
+def test_merge_networks_remaps_original_ids_that_collide_with_generated_suffixes():
+    nodes = GeoDataFrame(
+        {"id": ["a", "a", "a_1"]}, geometry=[Point(x, 0) for x in range(3)]
+    )
+    edges = GeoDataFrame(
+        {"from_id": ["a"], "to_id": ["a_1"]}, geometry=[LineString([(0, 0), (2, 0)])]
+    )
+    with warns(UserWarning, match="duplicated"):
+        merged = snkit.network.merge_networks([snkit.Network(nodes, edges), snkit.Network()])
+
+    assert merged.nodes.id.tolist() == ["a", "a_1", "a_1_1"]
+    assert merged.edges[["from_id", "to_id"]].values.tolist() == [["a", "a_1_1"]]
 
 
 def test_merge_networks_warns_and_fills_null_ids():

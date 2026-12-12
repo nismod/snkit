@@ -172,7 +172,7 @@ def frame_to_arrow(frame: Frame, encoding: str = "interleaved") -> Any:
     pa = _pyarrow()
     table = pa.Table.from_pandas(pd.DataFrame(frame).drop(columns=GEOM), preserve_index=False)
     array, field = geometry_array(frame[GEOM].array, encoding, frame.crs)
-    return table.append_column(field, array).replace_schema_metadata(None)
+    return pa.Table.from_arrays([*table.columns, array], schema=pa.schema([*table.schema, field]))
 
 
 def geo_metadata(kind: str, crs: Any, bounds: Optional[Box] = None) -> bytes:

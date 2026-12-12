@@ -773,6 +773,31 @@ def test_stitch_on_ids_or_a_column():
         assert "source" not in whole.nodes.columns
 
 
+def test_stitch_on_key_groups_all_cross_source_matches_and_relabels_components():
+    west = snkit.label_components(net([(0, 0), (0, 1)], [(2, 0), (2, 1)]))
+    east = snkit.label_components(net([(4, 0), (4, 1)]))
+    west.nodes["key"] = ["border", "town", "border", "town"]
+    east.nodes["key"] = ["border", None]
+    west.nodes["_snkit_side"] = ["first", "kept", "other", "town"]
+
+    merged = valid(snkit.stitch({"west": west, "east": east}, on="key"))
+
+    assert merged.nodes["id"].tolist() == [0, 1, 3, 5]
+    assert topology(merged) == [[0, 1], [0, 3], [0, 5]]
+    assert merged.edges["source"].tolist() == ["west", "west", "east"]
+    assert merged.nodes["_snkit_side"].iloc[0] == "first"
+    assert merged.nodes["component"].tolist() == [0, 0, 0, 0]
+    assert merged.edges["component"].tolist() == [0, 0, 0]
+
+
+@pytest.mark.parametrize("on", [None, "id"])
+def test_stitch_empty_networks_have_topology_columns(on):
+    merged = valid(snkit.stitch([], on=on))
+
+    assert merged.nodes.empty and merged.edges.empty
+    assert merged.edges.columns.tolist() == ["id", "from_id", "to_id", "source", "geometry"]
+
+
 def test_set_operations_on_whole_edges():
     a = net([(0, 0), (1, 0)], [(1, 0), (2, 0)])
     b = net([(1, 0.01), (2, 0.01)], [(2, 0.01), (3, 0)])

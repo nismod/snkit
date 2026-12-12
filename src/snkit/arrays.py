@@ -230,7 +230,8 @@ class Frame(pd.DataFrame):
     def to_geopandas(self) -> GeoDataFrame:
         """The same table as a GeoDataFrame, with a geometry object for each row"""
         table = pd.DataFrame(self).drop(columns=GEOM)
-        return GeoDataFrame(table, geometry=GeoSeries(self[GEOM].array.to_shapely(), crs=self.crs), crs=self.crs)
+        geometry = GeoSeries(self[GEOM].array.to_shapely(), index=table.index, crs=self.crs)
+        return GeoDataFrame(table, geometry=geometry, crs=self.crs)
 
     def to_arrow(self, encoding: str = "interleaved") -> Any:
         """The same table as a :class:`pyarrow.Table` with GeoArrow geometry.
