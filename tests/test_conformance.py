@@ -1,4 +1,4 @@
-"""Run the conformance cases, and check that what is generated from them is up to date.
+"""Run the conformance cases and check that the gallery can be generated.
 
 The cases are data files in ``conformance/``; see ``conformance/README.md``.
 """
@@ -65,15 +65,19 @@ def test_compare_notices_differences():
     assert run.compare(expected, {"error": True})
 
 
-def test_examples_page_is_up_to_date():
+def test_example_gallery_from_cases(tmp_path, monkeypatch):
     examples = make_examples()
     cases = examples.ordered_cases()
-    page = examples.PAGE.read_text(encoding="utf-8")
-    assert page == examples.render_page(cases), "run `python docs/make_examples.py`"
+    images = tmp_path / "_static" / "examples"
+    images.mkdir(parents=True)
+    (images / "stale.svg").touch()
+    monkeypatch.setattr(examples, "draw", lambda case, path: path.write_text(case["title"], encoding="utf-8"))
 
+    examples.main(tmp_path)
 
-def test_example_figures_are_up_to_date():
-    examples = make_examples()
-    cases = examples.ordered_cases()
-    images = sorted(path.name for path in examples.IMAGES.glob("*.svg"))
-    assert images == examples.image_names(cases), "run `python docs/make_examples.py`"
+    page = (tmp_path / "examples.md").read_text(encoding="utf-8")
+    expected = examples.image_names(cases)
+    assert sorted(path.name for path in images.glob("*.svg")) == expected
+    assert page.count("](_static/examples/") == len(expected)
+    for filename in expected:
+        assert f"](_static/examples/{filename})" in page

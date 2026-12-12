@@ -808,8 +808,8 @@ it in memory.
 Because the kernel is compiled, `snkit` is no longer a pure-Python package. It is built
 with maturin; the version number is the one in `kernel/Cargo.toml`. One wheel per platform
 serves every Python version from 3.9 (the stable ABI). Installing from source needs a Rust
-toolchain. Releases need wheels built for each platform: `kernel/workflows/package.yml` is
-a workflow for that, to replace `.github/workflows/package.yml`.
+toolchain. The [package workflow](https://github.com/nismod/snkit/blob/main/.github/workflows/package.yml)
+builds wheels and smoke-tests the installed Python package on Linux, macOS, and Windows.
 
 ## 9. Migration from the current API
 

@@ -1,39 +1,120 @@
 name: package
 
 on:
+  push:
+    branches: [main, develop]
+  pull_request:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: Build
+  wheel:
+    name: Wheel (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - platform: macos-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+          - platform: windows-x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build native wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.16.0
+          rust-toolchain: stable
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist
+
+      - name: Install the wheel
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          (wheel,) = Path("dist").glob("*.whl")
+          subprocess.run([sys.executable, "-m", "pip", "install", str(wheel)], check=True)
+
+      - name: Exercise the installed Python API
+        shell: python
+        run: |
+          from shapely.geometry import LineString
+          from snkit import from_edges, split_edges_at_crossings, validate
+
+          network = from_edges([
+              LineString([(0, 0), (2, 2)]),
+              LineString([(0, 2), (2, 0)]),
+          ])
+          network = split_edges_at_crossings(network)
+          assert (len(network.nodes), len(network.edges)) == (5, 4)
+          assert not validate(network)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build SDist and wheel
-        run: pipx run build
+      - name: Build source distribution
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.16.0
+          rust-toolchain: stable
+          command: sdist
+          args: --manifest-path kernel/Cargo.toml --out dist
 
       - name: Check metadata
         run: pipx run twine check dist/*
 
       - uses: actions/upload-artifact@v4
         with:
-          path: dist/*
+          name: package-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
 
-  upload_all:
-    name: Upload if release
-    needs: [build]
+  publish:
+    name: Publish to PyPI
+    needs: [wheel, sdist]
     runs-on: ubuntu-latest
     if: github.event_name == 'release' && github.event.action == 'published'
 
     steps:
-      - uses: actions/setup-python@v5
-
       - uses: actions/download-artifact@v4
         with:
-          name: artifact
+          pattern: package-*
           path: dist
+          merge-multiple: true
+
+      - name: Check release metadata
+        run: pipx run twine check dist/*
 
       - name: Deploy to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

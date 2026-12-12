@@ -7,8 +7,8 @@ exist are removed.
 
     python docs/make_examples.py
 
-The page and the list of figures are generated, never edited by hand, and a
-test (``tests/test_conformance.py``) fails if either is out of date.
+Sphinx runs the generator before reading the documentation sources. Running
+the command above renders just the gallery.
 """
 
 from __future__ import annotations
@@ -25,8 +25,7 @@ sys.path.insert(0, str(ROOT / "conformance"))
 
 import run  # noqa: E402
 
-PAGE = ROOT / "docs" / "source" / "examples.md"
-IMAGES = ROOT / "docs" / "source" / "_static" / "examples"
+SOURCE = ROOT / "docs" / "source"
 
 # sections of the page: heading, a line of introduction, and the operations in it
 GROUPS: List[Tuple[str, str, List[str]]] = [
@@ -601,17 +600,20 @@ def draw(case: Dict[str, Any], path: Path) -> None:
         plt.close(figure)
 
 
-def main() -> None:
+def main(source: Path = SOURCE) -> None:
     cases = ordered_cases()
-    IMAGES.mkdir(parents=True, exist_ok=True)
+    images = source / "_static" / "examples"
+    images.mkdir(parents=True, exist_ok=True)
     wanted = set(image_names(cases))
-    for path in IMAGES.glob("*.svg"):
+    for path in images.glob("*.svg"):
         if path.name not in wanted:
             path.unlink()
     for name, case in cases.items():
-        draw(case, IMAGES / image_name(name))
-    PAGE.write_text(render_page(cases), encoding="utf-8")
-    print(f"drew {len(cases)} figures and wrote {PAGE.relative_to(ROOT)}")
+        draw(case, images / image_name(name))
+    page = source / "examples.md"
+    content = render_page(cases)
+    if not page.exists() or page.read_text(encoding="utf-8") != content:
+        page.write_text(content, encoding="utf-8")
 
 
 if __name__ == "__main__":

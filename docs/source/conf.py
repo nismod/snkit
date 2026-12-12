@@ -12,13 +12,16 @@
 # add these directories to sys.path here. If the directory is relative to the
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 #
-import os
+from importlib.metadata import PackageNotFoundError, version as package_version
+from pathlib import Path
 import sys
 
 from sphinx.ext.apidoc import main as run_apidoc
 
-__location__ = os.path.abspath(os.path.join(os.path.dirname(__file__)))
-sys.path.insert(0, os.path.join(__location__, "..", "..", "src"))
+SOURCE = Path(__file__).resolve().parent
+sys.path.insert(0, str(SOURCE.parent))
+
+from make_examples import main as generate_examples  # noqa: E402
 
 
 # -- Project information
@@ -27,32 +30,27 @@ project = "snkit"
 copyright = "2019, Tom Russell"
 author = "Tom Russell"
 
-# The short X.Y version
-version = ""
-# The full version, including alpha/beta/rc tags
-release = ""
-
 try:
-    from smif import __version__
-
-    version = __version__
-except ImportError:
-    pass
-else:
-    release = version
+    release = package_version(project)
+except PackageNotFoundError:
+    release = ""
+version = release
 
 # -- Generate API docs pages for autodoc
-output_dir = os.path.join(__location__, "api")
-module_dir = os.path.join(__location__, "..", "..", "src", "snkit")
-templates_dir = os.path.join(__location__, "_templates")
-
-run_apidoc(["--force", "--module-first", "--output-dir", output_dir, module_dir])
+run_apidoc(
+    ["--force", "--module-first", "--output-dir", str(SOURCE / "api"), str(SOURCE.parents[1] / "src" / "snkit")]
+)
 
 # -- General configuration
 
 
+def build_examples(app):
+    generate_examples(Path(app.srcdir))
+
+
 # Extra styles, found in _static
 def setup(app):
+    app.connect("builder-inited", build_examples)
     app.add_css_file("theme_tweaks.css")
 
 

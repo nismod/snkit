@@ -1,5 +1,6 @@
 # Add your pinned requirements for building docs (exclude any packages which can safely be
 # mocked in docs/conf.py
+matplotlib
 myst-parser
 numpy
 pandas
