@@ -805,6 +805,23 @@ def test_drop_duplicate_geometries():
     assert (deduped.index == pd.Index([2, 5, 7, 13])).all()
 
 
+def test_concat_dedup_matches_geometry_and_subset_columns():
+    a = Point(0, 0)
+    b = Point(0, 1)
+    first = GeoDataFrame(
+        {"kind": ["a", "b"], "source": ["first", "first"]}, geometry=[a, a]
+    )
+    second = GeoDataFrame(
+        {"kind": ["a", "a"], "source": ["second", "second"]}, geometry=[a, b]
+    )
+
+    deduped = snkit.network.concat_dedup([first, second], keep="last", subset=["kind"])
+
+    assert deduped["kind"].tolist() == ["b", "a", "a"]
+    assert deduped["source"].tolist() == ["first", "second", "second"]
+    assert deduped.geometry.tolist() == [a, a, b]
+
+
 @mark.skipif(not USE_NX, reason="networkx not available")
 def test_to_networkx(connected):
     """Test conversion to networkx"""

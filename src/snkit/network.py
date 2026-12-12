@@ -621,12 +621,9 @@ def node_connectivity_degree(node: str, network: Network) -> int:
 def drop_duplicate_geometries(
     gdf: GeoDataFrame, keep: Optional[str] = "first", subset: Optional[list[str]] = None
 ) -> GeoDataFrame:
-    """Drop duplicate geometries from a dataframe"""
-    if subset is None:
-        subset = [gdf.geometry.name]
-    else:
-        subset = list(set(subset) + set([gdf.geometry.name]))
-    return gdf.drop_duplicates(subset=subset, keep=keep)
+    """Drop rows that match on geometry and any additional subset columns."""
+    columns = [gdf.geometry.name, *(subset or [])]
+    return gdf.drop_duplicates(subset=columns, keep=keep)
 
 
 def nearest_point_on_edges(point: Point, edges: GeoDataFrame) -> Point:
