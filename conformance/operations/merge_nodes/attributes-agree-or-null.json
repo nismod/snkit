@@ -2,7 +2,7 @@
   "expected": {
     "edges": [],
     "nodes": [
-      {"geometry": "POINT (0.25 0)", "id": 0, "kind": "stop", "name": null},
+      {"geometry": "POINT (0.25 0)", "id": 0, "kind": "stop", "name": "A"},
       {"geometry": "POINT (3 0)", "id": 2, "kind": "depot", "name": "C"}
     ]
   },

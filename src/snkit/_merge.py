@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Dict, Optional, Union
 
 import pandas as pd
 
@@ -53,7 +53,7 @@ def merge_network(
     """Pass Arrow tables to the native operation and translate its result."""
     pa = _pyarrow()
     rules = {column: rule for column, rule in (agg or {}).items() if not callable(rule)}
-    callbacks = {column: rule for column, rule in (agg or {}).items() if callable(rule)}
+    callbacks: Dict[str, Union[str, Callable[..., Any]]] = {column: rule for column, rule in (agg or {}).items() if callable(rule)}
     attributes = set(network.nodes.columns) - {ID, FROM, TO, GEOM}
     if missing := (rules.keys() | callbacks.keys()) - attributes:
         raise ValueError(f"unknown node attributes in agg: {sorted(missing)}")
@@ -85,9 +85,9 @@ def merge_network(
             parents = lineage.nodes.set_index("parent_id")[ID]
             winners = parents.reindex(network.nodes[ID])
             groups = pd.Index(merged.nodes[ID]).get_indexer(winners)
-            attributes = aggregate(network.nodes[list(callbacks)], groups, len(merged.nodes), callbacks)
+            reduced = aggregate(network.nodes[list(callbacks)], groups, len(merged.nodes), callbacks)
             for column in callbacks:
-                merged.nodes[column] = attributes[column]
+                merged.nodes[column] = reduced[column]
         if return_lineage:
             return merged, lineage
     return merged

@@ -1,8 +1,8 @@
 {
   "expected": {
     "edges": [
-      {"from_id": 0, "geometry": "LINESTRING (0 0, 1 0)", "id": 10, "to_id": 1},
-      {"from_id": 1, "geometry": "LINESTRING (1 0, 2 0)", "id": 7, "to_id": 2}
+      {"from_id": 0, "geometry": "LINESTRING (0 0, 1 0)", "id": 0, "id_original": 10, "to_id": 1},
+      {"from_id": 1, "geometry": "LINESTRING (1 0, 2 0)", "id": 1, "id_original": 7, "to_id": 2}
     ],
     "nodes": [
       {"geometry": "POINT (0 0)", "id": 0},
@@ -16,7 +16,7 @@
       {"geometry": "LINESTRING (1 0, 2 0)", "id": 7}
     ]
   },
-  "note": "A column named id that holds unique non-negative integers is used as the edge ids.",
+  "note": "Integer input IDs are preserved as id_original. snkit assigns its own topology IDs.",
   "operation": "from_edges",
   "parameters": {},
   "title": "Ids supplied as integers"

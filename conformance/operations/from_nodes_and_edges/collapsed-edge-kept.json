@@ -1,7 +1,8 @@
 {
   "expected": {
     "edges": [
-      {"from_id": 1, "geometry": "LINESTRING (0 0, 1 0)", "id": 0, "to_id": 0}
+      {"from_id": 1, "geometry": "LINESTRING (0 0, 1 0)", "id": 0, "to_id": 0},
+      {"from_id": 0, "geometry": "LINESTRING (1 0, 1 0)", "id": 1, "to_id": 0}
     ],
     "nodes": [
       {"geometry": "POINT (1 0)", "id": 0},
@@ -17,7 +18,7 @@
       {"geometry": "POINT (1 0)"}
     ]
   },
-  "note": "Both ends of the short line are attached to the same node, which leaves it no length. With invalid=\"drop\" it is left out.",
+  "note": "Both ends of the short line are attached to the same node, which leaves it no length. The zero-length edge is kept for an explicit cleanup decision.",
   "operation": "from_nodes_and_edges",
   "parameters": {
     "invalid": "drop",

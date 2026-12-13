@@ -1,8 +1,8 @@
 {
   "expected": {
     "edges": [
-      {"from_id": 0, "geometry": "LINESTRING (0 0, 1 0)", "id": 5, "to_id": 1},
-      {"from_id": 1, "geometry": "LINESTRING (1 0, 2 0)", "id": 3, "to_id": 2}
+      {"code": 5, "from_id": 0, "geometry": "LINESTRING (0 0, 1 0)", "id": 0, "to_id": 1},
+      {"code": 3, "from_id": 1, "geometry": "LINESTRING (1 0, 2 0)", "id": 1, "to_id": 2}
     ],
     "nodes": [
       {"geometry": "POINT (0 0)", "id": 0},
@@ -16,7 +16,7 @@
       {"code": 3, "geometry": "LINESTRING (1 0, 2 0)"}
     ]
   },
-  "note": "edge_id names the column to use as ids. It is used directly because it holds unique non-negative integers.",
+  "note": "The named input ID column remains an attribute. snkit assigns separate topology IDs.",
   "operation": "from_edges",
   "parameters": {
     "edge_id": "code"

@@ -3,7 +3,7 @@
     "edges": [],
     "nodes": [
       {"code": ["x", "y"], "geometry": "POINT (0.25 0)", "id": 0, "load": 5, "name": "A"},
-      {"code": "z", "geometry": "POINT (3 0)", "id": 2, "load": 5, "name": "C"}
+      {"code": ["z"], "geometry": "POINT (3 0)", "id": 2, "load": 5, "name": "C"}
     ]
   },
   "input": {

@@ -1,11 +1,11 @@
 {
   "expected": {
     "edges": [
-      {"from_id": 0, "geometry": "LINESTRING (0 0, 0.5 0.5, 1 0)", "id": 0, "to_id": 1}
+      {"from_id": 0, "from_id_original": 0, "geometry": "LINESTRING (0 0, 0.5 0.5, 1 0)", "id": 0, "to_id": 1, "to_id_original": 1}
     ],
     "nodes": [
-      {"geometry": "POINT (0 0)", "id": 0},
-      {"geometry": "POINT (1 0)", "id": 1}
+      {"geometry": "POINT (0 0)", "id": 0, "id_original": 0},
+      {"geometry": "POINT (1 0)", "id": 1, "id_original": 1}
     ]
   },
   "input": {

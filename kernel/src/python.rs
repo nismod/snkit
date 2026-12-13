@@ -77,9 +77,13 @@ fn components_settle(mut parent: numpy::PyReadwriteArray1<'_, u32>) -> PyResult<
 fn point_components<'py>(py: Python<'py>, xy: Points<'py>, tolerance: f64) -> PyResult<IntOut<'py>> {
     let xy = xy.as_slice()?;
     if xy.len() % 2 != 0 || !tolerance.is_finite() || tolerance < 0.0 || xy.iter().any(|x| !x.is_finite()) {
-        return Err(PyValueError::new_err("coordinates and tolerance must be finite, and tolerance nonnegative"));
+        return Err(PyValueError::new_err(
+            "coordinates and tolerance must be finite, and tolerance nonnegative",
+        ));
     }
-    Ok(py.allow_threads(|| crate::points::point_components(xy, tolerance)).into_pyarray(py))
+    Ok(py
+        .allow_threads(|| crate::points::point_components(xy, tolerance))
+        .into_pyarray(py))
 }
 
 /// Turn component labels into consecutive group numbers, and mark the first of each group.
@@ -360,7 +364,10 @@ fn stream(source: &Bound<'_, PyAny>) -> PyResult<RecordBatchStreamReader> {
         .call_method0("__arrow_c_stream__")
         .map_err(|_| PyTypeError::new_err("expected Arrow data: an object with an __arrow_c_stream__ method"))?;
     let capsule = capsule.downcast::<PyCapsule>()?;
-    if !capsule.name()?.is_some_and(|name| name.to_bytes() == b"arrow_array_stream") {
+    if !capsule
+        .name()?
+        .is_some_and(|name| name.to_bytes() == b"arrow_array_stream")
+    {
         return Err(PyTypeError::new_err("expected an arrow_array_stream capsule"));
     }
     let reader = unsafe { RecordBatchStreamReader::from_raw(capsule.pointer() as *mut FFI_ArrowArrayStream) };
@@ -400,13 +407,22 @@ fn merge_network<'py>(
         "extend" => Geometry::Extend,
         _ => return Err(PyValueError::new_err("geometry must be 'move' or 'extend'")),
     };
-    let options = MergeOptions { tolerance, position, geometry, rules: rules.unwrap_or_default(), max_spread, return_lineage };
+    let options = MergeOptions {
+        tolerance,
+        position,
+        geometry,
+        rules: rules.unwrap_or_default(),
+        max_spread,
+        return_lineage,
+    };
     let (nodes, edges, pairs) = (stream(nodes)?, stream(edges)?, pairs.map(stream).transpose()?);
-    let output = py.allow_threads(move || {
-        let network = Network::new(Table::from_reader(nodes)?, Table::from_reader(edges)?);
-        let pairs = pairs.map(Table::from_reader).transpose()?;
-        crate::network::merge_nodes(&network, pairs.as_ref(), &options)
-    }).map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let output = py
+        .allow_threads(move || {
+            let network = Network::new(Table::from_reader(nodes)?, Table::from_reader(edges)?);
+            let pairs = pairs.map(Table::from_reader).transpose()?;
+            crate::network::merge_nodes(&network, pairs.as_ref(), &options)
+        })
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
     let (nodes, edges) = output.network.into_tables();
     let mut capsules = vec![arrow_capsule(py, nodes)?, arrow_capsule(py, edges)?];
     if let Some(lineage) = output.lineage {
@@ -426,10 +442,12 @@ fn reduce_attributes<'py>(
     rules: BTreeMap<String, String>,
 ) -> PyResult<Bound<'py, PyCapsule>> {
     let (groups, reader) = (groups.as_slice()?, stream(source)?);
-    let reduced = py.allow_threads(move || {
-        let batch = Table::from_reader(reader)?.concat()?;
-        crate::reduce::aggregate(&batch, groups, count, &rules)
-    }).map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let reduced = py
+        .allow_threads(move || {
+            let batch = Table::from_reader(reader)?.concat()?;
+            crate::reduce::aggregate(&batch, groups, count, &rules)
+        })
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
     arrow_capsule(py, Table::from_batch(reduced))
 }
 

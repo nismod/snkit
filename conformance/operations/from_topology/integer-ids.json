@@ -1,11 +1,11 @@
 {
   "expected": {
     "edges": [
-      {"from_id": 2, "geometry": "LINESTRING (1 0, 0 0)", "id": 0, "to_id": 5}
+      {"from_id": 1, "from_id_original": 2, "geometry": "LINESTRING (1 0, 0 0)", "id": 0, "to_id": 0, "to_id_original": 5}
     ],
     "nodes": [
-      {"geometry": "POINT (0 0)", "id": 5},
-      {"geometry": "POINT (1 0)", "id": 2}
+      {"geometry": "POINT (0 0)", "id": 0, "id_original": 5},
+      {"geometry": "POINT (1 0)", "id": 1, "id_original": 2}
     ]
   },
   "input": {
@@ -17,7 +17,7 @@
       {"geometry": "POINT (1 0)", "id": 2}
     ]
   },
-  "note": "Non-negative integer ids are used as they are. Edges have no ids here, so they are numbered from 0.",
+  "note": "Integer input IDs stay as attributes and the endpoints are remapped to the generated topology IDs.",
   "operation": "from_topology",
   "parameters": {},
   "title": "Tables that refer to each other by integer ids"

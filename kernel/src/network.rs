@@ -7,7 +7,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, FixedSizeListArray, Float64Array, LargeListArray, ListArray, StructArray, UInt64Array};
+use arrow::array::{
+    Array, ArrayRef, FixedSizeListArray, Float64Array, LargeListArray, ListArray, StructArray, UInt64Array,
+};
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -38,7 +40,10 @@ impl Table {
     }
 
     pub fn from_batch(batch: RecordBatch) -> Self {
-        Self { schema: batch.schema(), batches: vec![batch] }
+        Self {
+            schema: batch.schema(),
+            batches: vec![batch],
+        }
     }
 
     pub fn into_batches(self) -> (SchemaRef, Vec<RecordBatch>) {
@@ -55,7 +60,11 @@ impl Table {
     fn project(&self, columns: &[usize]) -> Result<Self, ArrowError> {
         Ok(Self {
             schema: Arc::new(self.schema.project(columns)?),
-            batches: self.batches.iter().map(|batch| batch.project(columns)).collect::<Result<_, _>>()?,
+            batches: self
+                .batches
+                .iter()
+                .map(|batch| batch.project(columns))
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -130,7 +139,10 @@ pub fn merge_nodes(
     if !options.tolerance.is_finite() || options.tolerance < 0.0 {
         return Err(invalid("tolerance must be finite and nonnegative"));
     }
-    if options.max_spread.is_some_and(|value| !value.is_finite() || value < 0.0) {
+    if options
+        .max_spread
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
+    {
         return Err(invalid("max_spread must be finite and nonnegative"));
     }
 
@@ -154,13 +166,23 @@ pub fn merge_nodes(
         None => crate::points::point_components(&points.coords, options.tolerance),
     };
     let (group, first) = group_index(&labels);
-    let keepers: Vec<usize> = first.iter().enumerate().filter_map(|(i, &keep)| keep.then_some(i)).collect();
+    let keepers: Vec<usize> = first
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &keep)| keep.then_some(i))
+        .collect();
     let same_nodes = keepers.len() == original.len();
     let (new_xy, merged_ids) = if same_nodes {
-        (Cow::Borrowed(points.coords.as_slice()), Cow::Borrowed(original.as_slice()))
+        (
+            Cow::Borrowed(points.coords.as_slice()),
+            Cow::Borrowed(original.as_slice()),
+        )
     } else {
         let merged_ids = keepers.iter().map(|&row| original[row]).collect();
-        (Cow::Owned(merged_points(&points.coords, &group, &keepers, options)?), Cow::Owned(merged_ids))
+        (
+            Cow::Owned(merged_points(&points.coords, &group, &keepers, options)?),
+            Cow::Owned(merged_ids),
+        )
     };
 
     let mut seen = HashSet::new();
@@ -216,7 +238,9 @@ pub fn merge_nodes(
         }
         batches.push(RecordBatch::try_new(edges.schema.clone(), columns)?);
     }
-    let node_lineage = options.return_lineage.then(|| group.iter().map(|&g| merged_ids[g as usize]).collect());
+    let node_lineage = options
+        .return_lineage
+        .then(|| group.iter().map(|&g| merged_ids[g as usize]).collect());
     let merged_nodes = if same_nodes && options.rules.is_empty() {
         nodes.clone()
     } else if same_nodes {
@@ -243,7 +267,10 @@ pub fn merge_nodes(
                 &reduced,
             )?);
         }
-        Table { schema: batches[0].schema(), batches }
+        Table {
+            schema: batches[0].schema(),
+            batches,
+        }
     } else {
         let attrs = attribute_columns(&nodes.schema, node_id_column, nodes_geometry);
         let attributes = nodes.project(&attrs)?.concat()?;
@@ -251,7 +278,12 @@ pub fn merge_nodes(
         let shape = make_points(new_xy.into_owned(), nodes.schema.field(nodes_geometry).data_type())?;
         let id = Arc::new(UInt64Array::from(merged_ids.into_owned()));
         Table::from_batch(node_batch(
-            &nodes.schema, node_id_column, id, nodes_geometry, shape, &attributes,
+            &nodes.schema,
+            node_id_column,
+            id,
+            nodes_geometry,
+            shape,
+            &attributes,
         )?)
     };
     let lineage = if let Some(node_lineage) = node_lineage {
@@ -262,11 +294,22 @@ pub fn merge_nodes(
     } else {
         None
     };
-    Ok(MergeResult { network: Network { nodes: merged_nodes, edges: Table { schema: edges.schema.clone(), batches } }, lineage })
+    Ok(MergeResult {
+        network: Network {
+            nodes: merged_nodes,
+            edges: Table {
+                schema: edges.schema.clone(),
+                batches,
+            },
+        },
+        lineage,
+    })
 }
 
 fn attribute_columns(schema: &Schema, id: usize, geometry: usize) -> Vec<usize> {
-    (0..schema.fields().len()).filter(|&col| col != id && col != geometry).collect()
+    (0..schema.fields().len())
+        .filter(|&col| col != id && col != geometry)
+        .collect()
 }
 
 fn node_batch(
@@ -278,18 +321,23 @@ fn node_batch(
     attributes: &RecordBatch,
 ) -> Result<RecordBatch, ArrowError> {
     let mut attribute = 0;
-    let (fields, columns): (Vec<_>, Vec<_>) = schema.fields().iter().enumerate().map(|(i, field)| {
-        if i == id_column {
-            (field.clone(), id.clone())
-        } else if i == geometry_column {
-            (field.clone(), geometry.clone())
-        } else {
-            let field = attributes.schema_ref().fields()[attribute].clone();
-            let column = attributes.column(attribute).clone();
-            attribute += 1;
-            (field, column)
-        }
-    }).unzip();
+    let (fields, columns): (Vec<_>, Vec<_>) = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            if i == id_column {
+                (field.clone(), id.clone())
+            } else if i == geometry_column {
+                (field.clone(), geometry.clone())
+            } else {
+                let field = attributes.schema_ref().fields()[attribute].clone();
+                let column = attributes.column(attribute).clone();
+                attribute += 1;
+                (field, column)
+            }
+        })
+        .unzip();
     let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     RecordBatch::try_new(schema, columns)
 }
@@ -299,8 +347,14 @@ fn invalid(message: impl Into<String>) -> ArrowError {
 }
 
 fn column_index(schema: &Schema, name: &str) -> Result<usize, ArrowError> {
-    let mut indices = schema.fields().iter().enumerate().filter_map(|(i, field)| (field.name() == name).then_some(i));
-    let index = indices.next().ok_or_else(|| invalid(format!("missing column '{name}'")))?;
+    let mut indices = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, field)| (field.name() == name).then_some(i));
+    let index = indices
+        .next()
+        .ok_or_else(|| invalid(format!("missing column '{name}'")))?;
     if indices.next().is_some() {
         return Err(invalid(format!("column '{name}' must be unique")));
     }
@@ -333,7 +387,8 @@ fn is_point_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::FixedSizeList(field, 2) => field.data_type() == &DataType::Float64,
         DataType::Struct(fields) if fields.len() == 2 => {
-            fields[0].name() == "x" && fields[1].name() == "y"
+            fields[0].name() == "x"
+                && fields[1].name() == "y"
                 && fields.iter().all(|field| field.data_type() == &DataType::Float64)
         }
         _ => false,
@@ -346,13 +401,23 @@ fn ids(batch: &RecordBatch, column: usize) -> Result<&UInt64Array, ArrowError> {
         .as_any()
         .downcast_ref::<UInt64Array>()
         .filter(|array| array.null_count() == 0)
-        .ok_or_else(|| invalid(format!("column '{}' must contain non-null uint64 IDs", batch.schema_ref().field(column).name())))
+        .ok_or_else(|| {
+            invalid(format!(
+                "column '{}' must contain non-null uint64 IDs",
+                batch.schema_ref().field(column).name()
+            ))
+        })
 }
 
 fn node_rows(ids: &UInt64Array, index: &HashMap<u64, usize>) -> Result<Vec<usize>, ArrowError> {
     ids.values()
         .iter()
-        .map(|id| index.get(id).copied().ok_or_else(|| invalid(format!("unknown node ID {id}"))))
+        .map(|id| {
+            index
+                .get(id)
+                .copied()
+                .ok_or_else(|| invalid(format!("unknown node ID {id}")))
+        })
         .collect()
 }
 
@@ -361,8 +426,14 @@ fn pair_components(pairs: &Table, index: &HashMap<u64, usize>) -> Result<Vec<i64
     let b = id_column(&pairs.schema, "node_b")?;
     let mut parent: Vec<u32> = (0..index.len() as u32).collect();
     for batch in &pairs.batches {
-        let a: Vec<_> = node_rows(ids(batch, a)?, index)?.into_iter().map(|i| i as i64).collect();
-        let b: Vec<_> = node_rows(ids(batch, b)?, index)?.into_iter().map(|i| i as i64).collect();
+        let a: Vec<_> = node_rows(ids(batch, a)?, index)?
+            .into_iter()
+            .map(|i| i as i64)
+            .collect();
+        let b: Vec<_> = node_rows(ids(batch, b)?, index)?
+            .into_iter()
+            .map(|i| i as i64)
+            .collect();
         crate::components::link(&mut parent, &a, &b);
     }
     crate::components::settle(&mut parent);
@@ -370,7 +441,13 @@ fn pair_components(pairs: &Table, index: &HashMap<u64, usize>) -> Result<Vec<i64
 }
 
 fn read_geometry(table: &Table, want: Want) -> Result<Parts, ArrowError> {
-    let parts = read_parts(table.batches.iter().cloned().map(Ok), &table.schema, Some(GEOMETRY), want).map_err(invalid)?;
+    let parts = read_parts(
+        table.batches.iter().cloned().map(Ok),
+        &table.schema,
+        Some(GEOMETRY),
+        want,
+    )
+    .map_err(invalid)?;
     if !parts.invalid.is_empty() || parts.row.len() != parts.rows as usize {
         return Err(invalid("expected one finite point or line per row in the network"));
     }
@@ -386,7 +463,10 @@ fn coordinates(xy: &[f64], row: usize) -> &[f64] {
 }
 
 fn merged_points(xy: &[f64], group: &[i64], keepers: &[usize], options: &MergeOptions) -> Result<Vec<f64>, ArrowError> {
-    let mut merged: Vec<_> = keepers.iter().flat_map(|&row| coordinates(xy, row).iter().copied()).collect();
+    let mut merged: Vec<_> = keepers
+        .iter()
+        .flat_map(|&row| coordinates(xy, row).iter().copied())
+        .collect();
     if options.position == Position::Centroid {
         merged.fill(0.0);
         let mut counts = vec![0; keepers.len()];
@@ -414,7 +494,9 @@ fn merged_points(xy: &[f64], group: &[i64], keepers: &[usize], options: &MergeOp
             })
             .fold(0.0, f64::max);
         if spread > max_spread {
-            return Err(invalid(format!("merging would move a node {spread}, more than max_spread={max_spread}")));
+            return Err(invalid(format!(
+                "merging would move a node {spread}, more than max_spread={max_spread}"
+            )));
         }
     }
     Ok(merged)
@@ -430,13 +512,20 @@ fn replace_ids(column: &mut ArrayRef, groups: &[i64], keepers: &[u64]) {
 
 fn make_points(xy: Vec<f64>, data_type: &DataType) -> Result<ArrayRef, ArrowError> {
     match data_type {
-        DataType::FixedSizeList(field, 2) => {
-            Ok(Arc::new(FixedSizeListArray::try_new(field.clone(), 2, Arc::new(Float64Array::from(xy)), None)?))
-        }
+        DataType::FixedSizeList(field, 2) => Ok(Arc::new(FixedSizeListArray::try_new(
+            field.clone(),
+            2,
+            Arc::new(Float64Array::from(xy)),
+            None,
+        )?)),
         DataType::Struct(fields) => {
             let x = Float64Array::from_iter_values(xy.iter().step_by(2).copied());
             let y = Float64Array::from_iter_values(xy.into_iter().skip(1).step_by(2));
-            Ok(Arc::new(StructArray::try_new(fields.clone(), vec![Arc::new(x), Arc::new(y)], None)?))
+            Ok(Arc::new(StructArray::try_new(
+                fields.clone(),
+                vec![Arc::new(x), Arc::new(y)],
+                None,
+            )?))
         }
         _ => Err(invalid("expected native two-dimensional GeoArrow coordinates")),
     }
@@ -446,7 +535,10 @@ fn make_lines(xy: Vec<f64>, offsets: Vec<i64>, data_type: &DataType) -> Result<A
     match data_type {
         DataType::List(field) => {
             let coordinates = make_points(xy, field.data_type())?;
-            let offsets = offsets.into_iter().map(i32::try_from).collect::<Result<Vec<_>, _>>()
+            let offsets = offsets
+                .into_iter()
+                .map(i32::try_from)
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| invalid("line coordinates exceed 32-bit GeoArrow offsets"))?;
             let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
             Ok(Arc::new(ListArray::try_new(field.clone(), offsets, coordinates, None)?))
@@ -454,14 +546,22 @@ fn make_lines(xy: Vec<f64>, offsets: Vec<i64>, data_type: &DataType) -> Result<A
         DataType::LargeList(field) => {
             let coordinates = make_points(xy, field.data_type())?;
             let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
-            Ok(Arc::new(LargeListArray::try_new(field.clone(), offsets, coordinates, None)?))
+            Ok(Arc::new(LargeListArray::try_new(
+                field.clone(),
+                offsets,
+                coordinates,
+                None,
+            )?))
         }
         _ => Err(invalid("expected native GeoArrow lines")),
     }
 }
 
 fn lineage_table(ids: Vec<u64>, parents: Vec<u64>) -> Result<Table, ArrowError> {
-    let schema = Arc::new(Schema::new(vec![Field::new(ID, DataType::UInt64, false), Field::new("parent_id", DataType::UInt64, false)]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(ID, DataType::UInt64, false),
+        Field::new("parent_id", DataType::UInt64, false),
+    ]));
     Ok(Table::from_batch(RecordBatch::try_new(
         schema,
         vec![Arc::new(UInt64Array::from(ids)), Arc::new(UInt64Array::from(parents))],
@@ -491,7 +591,8 @@ mod tests {
                 Arc::new(StringArray::from(vec![None, Some("P-42"), Some("unmatched")])),
                 make_points(vec![0., 0., 10., 0., 100., 0.], &point_type).unwrap(),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let edges = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new(ID, DataType::UInt64, false),
@@ -503,12 +604,21 @@ mod tests {
                 Arc::new(UInt64Array::from(vec![14, 38])),
                 Arc::new(UInt64Array::from(vec![42, 99])),
                 Arc::new(UInt64Array::from(vec![7, 99])),
-                make_lines(vec![0., 0., 10., 0., 100., 0., 101., 1., 100., 0.], vec![0, 2, 5], &line_type).unwrap(),
+                make_lines(
+                    vec![0., 0., 10., 0., 100., 0., 101., 1., 100., 0.],
+                    vec![0, 2, 5],
+                    &line_type,
+                )
+                .unwrap(),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let schema = edges.schema();
         // Two batches let the edit share the unchanged, disjoint edge geometry.
-        let edges = Table { schema, batches: vec![edges.slice(0, 1), edges.slice(1, 1)] };
+        let edges = Table {
+            schema,
+            batches: vec![edges.slice(0, 1), edges.slice(1, 1)],
+        };
         Network::new(Table::from_batch(nodes), edges)
     }
 
@@ -528,10 +638,16 @@ mod tests {
             Field::new("node_a", DataType::UInt64, false),
             Field::new("node_b", DataType::UInt64, false),
         ]);
-        Table::from_batch(RecordBatch::try_new(
-            Arc::new(schema),
-            vec![Arc::new(UInt64Array::from(vec![a])), Arc::new(UInt64Array::from(vec![b]))],
-        ).unwrap())
+        Table::from_batch(
+            RecordBatch::try_new(
+                Arc::new(schema),
+                vec![
+                    Arc::new(UInt64Array::from(vec![a])),
+                    Arc::new(UInt64Array::from(vec![b])),
+                ],
+            )
+            .unwrap(),
+        )
     }
 
     #[test]
@@ -542,8 +658,14 @@ mod tests {
         assert_eq!(output.network.edges.ids(ID).unwrap(), [14, 38]);
         assert_eq!(output.network.edges.ids(FROM).unwrap(), [42, 99]);
         assert_eq!(output.network.edges.ids(TO).unwrap(), [42, 99]);
-        assert_eq!(read_geometry(&output.network.edges, Want::Lines).unwrap().coords[..4], [5., 0., 5., 0.]);
-        assert!(Arc::ptr_eq(input.edges.batches[1].column(3), output.network.edges.batches[1].column(3)));
+        assert_eq!(
+            read_geometry(&output.network.edges, Want::Lines).unwrap().coords[..4],
+            [5., 0., 5., 0.]
+        );
+        assert!(Arc::ptr_eq(
+            input.edges.batches[1].column(3),
+            output.network.edges.batches[1].column(3)
+        ));
         assert_eq!(input.edges.ids(TO).unwrap(), [7, 99]);
 
         let attrs = output.network.nodes.concat().unwrap();
@@ -571,11 +693,28 @@ mod tests {
     #[test]
     fn selected_pairs_validate_unknown_ids_and_spread() {
         let input = network();
-        assert!(merge_nodes(&input, Some(&pair(42, 77)), &options()).err().unwrap().to_string().contains("unknown node ID 77"));
-        let limited = MergeOptions { max_spread: Some(4.0), ..options() };
-        assert!(merge_nodes(&input, Some(&pair(42, 7)), &limited).err().unwrap().to_string().contains("max_spread"));
-        let extended = MergeOptions { geometry: Geometry::Extend, ..options() };
+        assert!(merge_nodes(&input, Some(&pair(42, 77)), &options())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("unknown node ID 77"));
+        let limited = MergeOptions {
+            max_spread: Some(4.0),
+            ..options()
+        };
+        assert!(merge_nodes(&input, Some(&pair(42, 7)), &limited)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("max_spread"));
+        let extended = MergeOptions {
+            geometry: Geometry::Extend,
+            ..options()
+        };
         let output = merge_nodes(&input, Some(&pair(42, 7)), &extended).unwrap().network;
-        assert_eq!(read_geometry(&output.edges, Want::Lines).unwrap().coords[..8], [5., 0., 0., 0., 10., 0., 5., 0.]);
+        assert_eq!(
+            read_geometry(&output.edges, Want::Lines).unwrap().coords[..8],
+            [5., 0., 0., 0., 10., 0., 5., 0.]
+        );
     }
 }

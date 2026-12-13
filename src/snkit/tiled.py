@@ -453,6 +453,8 @@ def _cut(tile: int, scratch: _Scratch, first_node: Any) -> Optional[Any]:
     rows, lines = _read_lines(table)
     position = pd.Index(rows)
     ends = scratch.read("ends", tile)
+    if ends is None:
+        raise RuntimeError(f"tile {tile} has edges but no recorded edge ends")
     which = position.get_indexer(ends[ROW].to_numpy())
     at_end = ends["end"].to_numpy().astype(bool)
     src, dst = np.full(len(rows), -1, dtype=np.int64), np.full(len(rows), -1, dtype=np.int64)

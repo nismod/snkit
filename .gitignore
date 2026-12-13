@@ -38,3 +38,7 @@ kernel/target
 # compiled kernel, built in place by an editable install
 *.so
 *.pyd
+
+# local agent skills
+.agents/
+.claude/
