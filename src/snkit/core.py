@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import shapely
 from geopandas import GeoDataFrame, GeoSeries
@@ -36,8 +37,9 @@ RESERVED = (ID, FROM, TO)
 
 # Lines or points to make a network from: a GeoDataFrame, a GeoSeries, a
 # sequence of geometries, or Arrow data (anything that offers an Arrow stream)
-Geometries = Union[GeoDataFrame, GeoSeries, Iterable[Any]]
+Geometries = Union[pd.DataFrame, GeoSeries, Iterable[Any]]
 Agg = Optional[Dict[str, Union[str, Callable[..., Any]]]]
+InferLines = Callable[[pd.DataFrame], K.FloatArray]
 
 
 @dataclass
@@ -56,6 +58,21 @@ class Lineage:
     def then(self, later: "Lineage") -> "Lineage":
         """Compose with the lineage of a following operation"""
         return Lineage(_compose(self.nodes, later.nodes), _compose(self.edges, later.edges))
+
+    def changes(self, before: Network, after: Network) -> Dict[str, pd.Index]:
+        """Report topology IDs added or removed between the input and result.
+
+        This complements the parent tables. A merged-away node can have a
+        descendant in those tables while its former ID is still removed.
+        Pass the endpoints of a workflow to report its net ID changes.
+        """
+        changes = {}
+        for kind in ("nodes", "edges"):
+            old = pd.Index(getattr(before, kind)[ID])
+            new = pd.Index(getattr(after, kind)[ID])
+            changes[f"added_{kind}"] = new.difference(old, sort=False)
+            changes[f"removed_{kind}"] = old.difference(new, sort=False)
+        return changes
 
 
 def _pairs(ids: Any, parents: Any) -> pd.DataFrame:
@@ -236,48 +253,130 @@ def _in_arrays(*data: Any) -> bool:
     return any(_is_arrow(item) or isinstance(item, Frame) for item in data)
 
 
-def _read(data: Geometries, want: str, invalid: str) -> Frame:
+def _read(
+    data: Geometries,
+    want: str,
+    invalid: str,
+    *,
+    infer: Optional[InferLines] = None,
+    inferred_column: str = "geometry_inferred",
+) -> Frame:
     """Read lines or points, from whatever form they come in, into a Frame.
 
-    Multi-part lines become a row for each part. Geometries that are missing,
-    empty, of the wrong kind or (for lines) without length are refused or dropped.
+    Multi-part lines become a row for each part. A feature with any unusable
+    part is refused or dropped as a whole.
     """
     if invalid not in ("raise", "drop"):
         raise ValueError("invalid must be 'raise' or 'drop'")
     kind = LineArray if want == "lines" else PointArray
     if isinstance(data, Frame):
-        if not isinstance(data[GEOM].array, kind):
+        array = data[GEOM].array
+        if not isinstance(array, kind):
             raise ValueError(f"expected {want}, in a table whose geometry is a {kind.__name__}")
-        return with_geometry(data, data[GEOM].array, data.crs)
+        bad = _invalid_geometry_rows(array)
+        _refuse(int(bad.sum()), want, invalid)
+        return with_geometry(data[~bad], array[~bad], data.crs) if bad.any() else with_geometry(data, array, data.crs)
     if _is_arrow(data):
         from snkit.io import arrow_to_frame
 
-        return arrow_to_frame(data, want, invalid)
+        return arrow_to_frame(data, want, invalid, infer=infer, inferred_column=inferred_column)
 
-    if isinstance(data, GeoDataFrame):
+    if isinstance(data, GeoDataFrame) and data.active_geometry_name is not None:
         table, geoms, crs = pd.DataFrame(data.drop(columns=data.geometry.name)), data.geometry.values, data.crs
     elif isinstance(data, GeoSeries):
         table, geoms, crs = pd.DataFrame(index=range(len(data))), data.values, data.crs
+    elif isinstance(data, pd.DataFrame):
+        if GEOM in data.columns:
+            table, geoms, crs = data.drop(columns=GEOM), data[GEOM], None
+        elif infer is not None:
+            table, geoms, crs = data, [None] * len(data), None
+        else:
+            raise ValueError("no geometry column found")
     else:
         geoms, crs = list(data), None
         table = pd.DataFrame(index=range(len(geoms)))
+    table = _preserve_columns(table, (GEOM,))
     geoms = np.empty(len(table), dtype=object) if len(table) == 0 else np.asarray(geoms, dtype=object)
+    missing = shapely.is_missing(geoms)
     rows = np.arange(len(geoms))
-    multi = shapely.get_type_id(geoms) == 5
+    bad = np.zeros(len(rows), dtype=bool)
+    multi = shapely.get_type_id(geoms) == shapely.GeometryType.MULTILINESTRING
     if want == "lines" and multi.any():
         # a row for each part, in place and in order
         parts, index = shapely.get_parts(geoms[multi], return_index=True)
+        bad[multi] = shapely.is_empty(geoms[multi])
         rows = np.concatenate([np.flatnonzero(~multi), np.flatnonzero(multi)[index]])
         order = np.argsort(rows, kind="stable")
         rows, geoms = rows[order], np.concatenate([geoms[~multi], parts])[order]
     geoms = shapely.force_2d(geoms)
-    ok = ~shapely.is_missing(geoms)
-    ok &= shapely.get_type_id(geoms) == (1 if want == "lines" else 0)
-    ok &= ~shapely.is_empty(geoms)
+    bad[rows[_invalid_shapely_rows(geoms, want)]] = True
+    _refuse(int((bad if infer is None else bad & ~missing).sum()), want, invalid)
+    keep = ~bad[rows]
+    array = kind.from_shapely(geoms[keep])
+    rows = rows[keep]
+    if infer is not None and isinstance(array, LineArray):
+        table, array, rows = _infer_lines(table, array, rows, missing, infer, inferred_column)
+    return with_geometry(table.iloc[rows], array, crs)
+
+
+def _invalid_shapely_rows(geoms: Any, want: str) -> npt.NDArray[np.bool_]:
+    kind = shapely.GeometryType.LINESTRING if want == "lines" else shapely.GeometryType.POINT
+    bad = (shapely.get_type_id(geoms) != kind) | shapely.is_empty(geoms)
+    coords, rows = shapely.get_coordinates(geoms, return_index=True)
+    bad[rows[~np.isfinite(coords).all(axis=1)]] = True
     if want == "lines":
-        ok &= shapely.length(geoms) > 0
-    _refuse(int((~ok).sum()), want, invalid)
-    return with_geometry(table.iloc[rows[ok]], kind.from_shapely(geoms[ok]), crs)
+        bad |= shapely.get_num_coordinates(geoms) < 2
+    return bad  # type: ignore[no-any-return]
+
+
+def _invalid_geometry_rows(array: Union[PointArray, LineArray]) -> npt.NDArray[np.bool_]:
+    if isinstance(array, PointArray):
+        return ~np.isfinite(array.xy).all(axis=1)  # type: ignore[no-any-return]
+    counts = np.diff(array.offsets)
+    bad = counts < 2
+    bad_coords = ~np.isfinite(array.coords).all(axis=1)
+    if bad_coords.any():
+        rows = np.searchsorted(array.offsets[1:], np.flatnonzero(bad_coords), side="right")
+        bad[rows] = True
+    return bad  # type: ignore[no-any-return]
+
+
+def _preserve_columns(table: pd.DataFrame, reserved: Sequence[str]) -> pd.DataFrame:
+    """Move caller columns out of the way of generated geometry and topology."""
+    occupied = set(table.columns)
+    names = {}
+    for column in reserved:
+        if column in occupied:
+            stem = f"{column}_original"
+            name, suffix = stem, 2
+            while name in occupied:
+                name = f"{stem}_{suffix}"
+                suffix += 1
+            names[column] = name
+            occupied.add(name)
+    return table.rename(columns=names) if names else table
+
+
+def _infer_lines(
+    table: pd.DataFrame,
+    lines: LineArray,
+    rows: K.IntArray,
+    missing: npt.NDArray[np.bool_],
+    infer: InferLines,
+    column: str,
+) -> Tuple[pd.DataFrame, LineArray, K.IntArray]:
+    """Fill only null geometries and restore input order after decoding."""
+    if not missing.any():
+        return table, lines, rows
+    if column in table.columns:
+        raise ValueError(f"column {column!r} already exists; choose another inferred_geometry_column")
+    missing_rows = np.flatnonzero(missing)
+    ends = infer(table.iloc[missing_rows])
+    inferred = LineArray(ends, 2 * np.arange(len(missing_rows) + 1, dtype=np.int64))
+    source = np.concatenate([rows, missing_rows])
+    order = np.argsort(source, kind="stable")
+    filled = LineArray._concat_same_type([lines, inferred]).take(order)
+    return table.assign(**{column: missing}), filled, source[order]
 
 
 def _refuse(count: int, want: str, invalid: str) -> None:
@@ -285,36 +384,16 @@ def _refuse(count: int, want: str, invalid: str) -> None:
         what = "edges" if want == "lines" else "nodes"
         raise ValueError(
             f"{count} geometries are not usable as {what} (missing, empty, "
-            "zero-length or the wrong type); pass invalid='drop' to discard them"
+            "non-finite XY coordinates or the wrong type); pass invalid='drop' to discard them"
         )
 
 
 def _set_ids(table: Frame, column: Optional[str]) -> Frame:
-    """Give a table an unsigned integer ``id``.
-
-    A column of unique non-negative integers is used as the id. Anything else
-    is kept as an ordinary attribute and a new id is generated.
-    """
-    geoms, crs = table[GEOM].array, table.crs
-    if column is None and ID in table.columns:
-        column = ID
-    table = pd.DataFrame(table)
-    if column is not None:
-        if column not in table.columns:
-            raise ValueError(f"no column named {column!r}")
-        values = table[column]
-        usable = pd.api.types.is_integer_dtype(values) and not values.isna().any() and bool((values >= 0).all())
-        if usable:
-            if not values.is_unique:
-                raise ValueError(f"ids in column {column!r} are not unique")
-            ids = values.to_numpy(dtype="uint64")
-            table = table.drop(columns=column)
-            table[ID] = ids
-            return with_geometry(table, geoms, crs)
-        if column in RESERVED:
-            table = table.rename(columns={column: f"{column}_original"})
-    table[ID] = np.arange(len(table), dtype="uint64")
-    return with_geometry(table, geoms, crs)
+    """Generate topology IDs, keeping caller IDs and attributes separately."""
+    if column is not None and column not in table.columns:
+        raise ValueError(f"no column named {column!r}")
+    attrs = _preserve_columns(pd.DataFrame(table), RESERVED)
+    return with_geometry(attrs.assign(id=np.arange(len(table), dtype="uint64")), table[GEOM].array, table.crs)
 
 
 def _distinct(points: K.FloatArray) -> Tuple[K.FloatArray, K.IntArray]:
@@ -353,12 +432,12 @@ def from_edges(
         Join line ends that are within this distance of each other. By default
         ends are joined only where their coordinates are equal.
     edge_id
-        Column to use as edge ids. It is used directly if it holds unique
-        non-negative integers; otherwise it is kept as an attribute and
-        integer ids are generated. Defaults to a column named ``id`` if any.
+        Optional name of an input edge ID column. Input IDs remain attributes.
+        A column named ``id`` is moved to an available ``id_original`` name.
+        snkit generates topology IDs in row order.
     invalid
-        ``"raise"`` or ``"drop"`` geometries that are missing, empty,
-        zero-length or not lines.
+        ``"raise"`` or ``"drop"`` for missing, empty, non-finite or
+        unsupported geometries. Finite zero-length lines are valid edges.
 
     Examples
     --------
@@ -400,6 +479,8 @@ def from_nodes_and_edges(
 
     Each line end is attached to the nearest node within ``tolerance`` and
     moved exactly onto it. Ends with no node in reach get a new node.
+    Input IDs are kept as attributes and snkit generates topology IDs.
+    An edge that becomes zero-length is retained.
 
     Examples
     --------
@@ -442,32 +523,38 @@ def from_nodes_and_edges(
     node_ids = node_table[ID].to_numpy(dtype="uint64")
     edge_table[FROM] = node_ids[src]
     edge_table[TO] = node_ids[dst]
-    # an edge both of whose ends were moved onto one node may be left with no length
-    has_length = K.line_measures(coords, offsets)[2] > 0
-    _refuse(int((~has_length).sum()), "lines", invalid)
     edge_table = with_geometry(edge_table, from_ragged(coords, offsets), crs)
-    edge_table = with_geometry(edge_table[has_length], lines_of(edge_table)[has_length], crs)
     return _like(Network(node_table, edge_table), _in_arrays(nodes, edges))  # type: ignore[no-any-return]
 
 
 def from_topology(
-    nodes: GeoDataFrame,
-    edges: GeoDataFrame,
+    nodes: Geometries,
+    edges: Geometries,
     tolerance: float = 0,
     node_id: str = ID,
     from_id: str = FROM,
     to_id: str = TO,
     edge_id: Optional[str] = None,
+    *,
+    infer_missing_geometry: bool = False,
+    inferred_geometry_column: str = "geometry_inferred",
 ) -> Network:
     """Create a network from tables that already refer to each other by id.
 
     Use this for data that has node ids and from/to columns of any type, for
-    example a network made by earlier versions of snkit. Ids are converted to
-    unsigned integers; ids that are not already non-negative integers are kept
-    as ordinary attributes (suffixed ``_original`` where the name is taken).
+    example a network made by earlier versions of snkit. snkit assigns new
+    unsigned integer topology IDs. Input IDs remain ordinary attributes,
+    with available ``_original`` names used for reserved columns.
 
     Each edge end must lie within ``tolerance`` of its node, and is moved
-    exactly onto it.
+    exactly onto it. A multi-part line becomes one edge per part, and every
+    part must fit the declared endpoints.
+
+    Set ``infer_missing_geometry=True`` to create straight lines for null
+    geometries or an edge table with no geometry column. Both endpoint IDs
+    must resolve to supplied nodes. When any line is inferred, the
+    ``inferred_geometry_column`` attribute is set to True for inferred lines
+    and False for provided lines. Choose an unused name for this column.
 
     Examples
     --------
@@ -484,38 +571,71 @@ def from_topology(
     >>> network.edges[["id", "from_id", "to_id"]].values.tolist()
     [[0, 0, 1]]
     """
+    if infer_missing_geometry and inferred_geometry_column in (*RESERVED, GEOM):
+        raise ValueError("inferred_geometry_column must be different from the geometry and topology columns")
+    return _from_topology(
+        nodes, edges, tolerance, node_id, from_id, to_id, edge_id,
+        infer_missing_geometry=infer_missing_geometry, inferred_geometry_column=inferred_geometry_column,
+    )
+
+
+def _from_topology(
+    nodes: Geometries,
+    edges: Geometries,
+    tolerance: float,
+    node_id: str = ID,
+    from_id: str = FROM,
+    to_id: str = TO,
+    edge_id: Optional[str] = None,
+    *,
+    preserve_ids: bool = False,
+    infer_missing_geometry: bool = False,
+    inferred_geometry_column: str = "geometry_inferred",
+) -> Network:
+    """Normalize supplied topology or restore snkit-owned IDs from storage."""
     original = _read(nodes, "points", "raise")
     if node_id not in original.columns:
         raise ValueError(f"nodes have no column named {node_id!r}")
     keys = pd.Index(original[node_id])
+    if keys.hasnans:
+        raise ValueError(f"nodes have missing ids in column {node_id!r}")
     if not keys.is_unique:
         raise ValueError(f"node ids in column {node_id!r} are not unique")
-    node_table = _set_ids(original, node_id)
-    edge_table = _read(edges, "lines", "raise")
-    edge_lines, edge_crs = lines_of(edge_table), edge_table.crs
-    for column in (from_id, to_id):
-        if column not in edge_table.columns:
-            raise ValueError(f"edges have no column named {column!r}")
-    src = keys.get_indexer(edge_table[from_id])
-    dst = keys.get_indexer(edge_table[to_id])
-    if (src < 0).any() or (dst < 0).any():
-        raise ValueError("edges refer to node ids that are not in the nodes table")
+    xy = points_of(original).xy
+
+    def endpoints(table: pd.DataFrame) -> Tuple[K.IntArray, K.IntArray]:
+        for column in (from_id, to_id):
+            if column not in table.columns:
+                raise ValueError(f"edges have no column named {column!r}")
+        src = keys.get_indexer(table[from_id])
+        dst = keys.get_indexer(table[to_id])
+        if (src < 0).any() or (dst < 0).any():
+            raise ValueError("edges refer to node ids that are not in the nodes table")
+        return src, dst
+
+    def straight_lines(table: pd.DataFrame) -> K.FloatArray:
+        src, dst = endpoints(table)
+        return xy[np.column_stack([src, dst]).ravel()]
+
+    edge_table = _read(
+        edges, "lines", "raise", infer=straight_lines if infer_missing_geometry else None,
+        inferred_column=inferred_geometry_column,
+    )
+    src, dst = endpoints(edge_table)
+    edge_lines = lines_of(edge_table)
+    edge_crs, node_crs = edge_table.crs, original.crs
+    if edge_crs is not None and node_crs is not None and edge_crs != node_crs:
+        raise ValueError("nodes and edges have different CRS")
+    crs = edge_crs if edge_crs is not None else node_crs
+
+    node_table = _set_ids(original, node_id) if not preserve_ids else _restore_ids(original)
     node_ids = node_table[ID].to_numpy(dtype="uint64")
-    converted = not np.array_equal(node_ids, np.asarray(keys))
-    renames = {}
-    for column in (from_id, to_id):
-        if converted:
-            renames[column] = f"{column}_original" if column in RESERVED else column
-    edge_table = pd.DataFrame(edge_table).rename(columns=renames)
-    if not converted:
-        edge_table = edge_table.drop(columns=[c for c in (from_id, to_id) if c not in RESERVED])
+    edge_table = _set_ids(edge_table, edge_id) if not preserve_ids else _restore_ids(edge_table)
     edge_table[FROM] = node_ids[src]
     edge_table[TO] = node_ids[dst]
-    edge_table = _set_ids(with_geometry(edge_table, edge_lines, edge_crs), edge_id)
-
+    node_table.crs = edge_table.crs = crs
     check_distance(Network(node_table, edge_table), tolerance)
-    xy = points_of(node_table).xy
-    coords, offsets = to_ragged(lines_of(edge_table))
+    coords, offsets = to_ragged(edge_lines)
     ends = _edge_ends(coords, offsets)
     gap = np.hypot(*(ends - xy[np.column_stack([src, dst]).ravel()]).T)
     if len(gap) and gap.max() > tolerance:
@@ -524,9 +644,23 @@ def from_topology(
             f"their node (the furthest is {gap.max():g} away): pass a larger tolerance "
             "to move them onto their nodes"
         )
-    coords = K.sync_ends(coords, offsets, xy, src, dst)
-    edge_table = with_geometry(edge_table, from_ragged(coords, offsets), edge_crs)
+    if (gap != 0).any():
+        coords = K.sync_ends(coords, offsets, xy, src, dst)
+        edge_table = with_geometry(edge_table, from_ragged(coords, offsets), crs)
     return _like(Network(node_table, edge_table), _in_arrays(nodes, edges))  # type: ignore[no-any-return]
+
+
+def _restore_ids(table: Frame) -> Frame:
+    """Keep existing topology IDs when reading a stored network."""
+    if ID not in table.columns:
+        raise ValueError("stored network tables require an 'id' column")
+    ids = table[ID]
+    if not pd.api.types.is_integer_dtype(ids) or ids.isna().any() or (ids < 0).any():
+        raise ValueError("stored topology IDs must be non-negative integers")
+    if not ids.is_unique:
+        raise ValueError("stored topology IDs must be unique")
+    table[ID] = ids.to_numpy(dtype="uint64")
+    return table
 
 
 def validate(network: Network, raise_errors: bool = False) -> List[str]:
@@ -558,16 +692,16 @@ def validate(network: Network, raise_errors: bool = False) -> List[str]:
             problems.append(f"{int(dangling.sum())} edges refer to nodes that do not exist")
     if len(nodes) and len(edges) and nodes.crs != edges.crs:
         problems.append("nodes and edges have different CRS")
-    if not is_arrays(network):  # geometry held in arrays is points and lines by construction
-        points, lines = geometry_array(nodes), geometry_array(edges)
-        bad_points = shapely.is_missing(points) | (shapely.get_type_id(points) != 0)
-        bad_points |= shapely.is_empty(points)
-        if bad_points.any():
-            problems.append(f"{int(bad_points.sum())} node geometries are not non-empty Points")
-        bad_lines = shapely.is_missing(lines) | (shapely.get_type_id(lines) != 1)
-        bad_lines |= shapely.is_empty(lines)
-        if bad_lines.any():
-            problems.append(f"{int(bad_lines.sum())} edge geometries are not non-empty LineStrings")
+    if is_arrays(network):
+        bad_points = _invalid_geometry_rows(points_of(nodes))
+        bad_lines = _invalid_geometry_rows(lines_of(edges))
+    else:
+        bad_points = _invalid_shapely_rows(geometry_array(nodes), "points")
+        bad_lines = _invalid_shapely_rows(geometry_array(edges), "lines")
+    if bad_points.any():
+        problems.append(f"{int(bad_points.sum())} node geometries are not finite non-empty Points")
+    if bad_lines.any():
+        problems.append(f"{int(bad_lines.sum())} edge geometries are not finite non-empty LineStrings")
     if not problems and len(edges):
         arrays = Arrays(network)
         ends = _edge_ends(arrays.coords, arrays.offsets)

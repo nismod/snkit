@@ -78,6 +78,7 @@ Contents
    :maxdepth: 2
 
    Getting Started <getting_started>
+   Architecture decisions for 2.0 <architecture>
    Design: spatial network operations API <design>
    Examples of every operation <examples>
 

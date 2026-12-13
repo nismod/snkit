@@ -202,21 +202,21 @@ op(
     "from_edges",
     "integer-ids",
     "Ids supplied as integers",
-    "A column named id that holds unique non-negative integers is used as the edge ids.",
+    "Integer input IDs are preserved as id_original. snkit assigns its own topology IDs.",
     {"lines": [L("0 0, 1 0", id=10), L("1 0, 2 0", id=7)]},
 )
 op(
     "from_edges",
     "text-ids",
     "Ids supplied as text",
-    "Ids that are not non-negative integers are kept as an attribute, id_original, and integer ids are generated.",
+    "Text input IDs are preserved as id_original. snkit assigns its own topology IDs.",
     {"lines": [L("0 0, 1 0", id="a"), L("1 0, 2 0", id="b")]},
 )
 op(
     "from_edges",
     "id-column",
     "Ids from a named column",
-    "edge_id names the column to use as ids. It is used directly because it holds unique non-negative integers.",
+    "The named input ID column remains an attribute. snkit assigns separate topology IDs.",
     {"lines": [L("0 0, 1 0", code=5), L("1 0, 2 0", code=3)]},
     edge_id="code",
 )
@@ -224,7 +224,7 @@ op(
     "from_edges",
     "invalid-dropped",
     "Unusable geometries, dropped",
-    "A line of no length, an empty line and a missing geometry cannot be edges. "
+    "A nonempty line of zero length can be an edge. Empty lines and missing geometries cannot. "
     'With invalid="drop" they are left out; the edges that remain are numbered from 0.',
     {
         "lines": [
@@ -242,7 +242,7 @@ op(
     "invalid-refused",
     "Unusable geometries, refused",
     "By default a geometry that cannot be an edge is an error.",
-    {"lines": [L("0 0, 1 0"), L("1 1, 1 1")]},
+    {"lines": [L("0 0, 1 0"), {"geometry": None}]},
     error=True,
 )
 op(
@@ -305,15 +305,15 @@ op(
     "from_nodes_and_edges",
     "node-ids",
     "Node ids supplied",
-    "Integer node ids are kept, and new nodes are numbered above the highest.",
+    "Original node IDs remain attributes. snkit numbers both supplied and inferred nodes.",
     {"points": [P("0 0", id=10), P("1 0", id=4)], "lines": [L("0 0, 1 0"), L("1 0, 1 1")]},
 )
 op(
     "from_nodes_and_edges",
-    "collapsed-edge-dropped",
+    "collapsed-edge-kept",
     "A line shorter than the tolerance",
     "Both ends of the short line are attached to the same node, which leaves it no length. "
-    'With invalid="drop" it is left out.',
+    "The zero-length edge is kept for an explicit cleanup decision.",
     {"points": [P("1 0")], "lines": [L("0 0, 0.9 0"), L("0.9 0, 1.1 0")]},
     tolerance=0.25,
     invalid="drop",
@@ -336,11 +336,23 @@ op(
     "from_topology",
     "integer-ids",
     "Tables that refer to each other by integer ids",
-    "Non-negative integer ids are used as they are. Edges have no ids here, so they are numbered from 0.",
+    "Integer input IDs stay as attributes and the endpoints are remapped to the generated topology IDs.",
     {
         "nodes": [P("0 0", id=5), P("1 0", id=2)],
         "edges": [L("1 0, 0 0", from_id=2, to_id=5)],
     },
+)
+op(
+    "from_topology",
+    "inferred-edge",
+    "A line inferred for explicit endpoints",
+    "The caller opts into straight-line geometry for missing edges. Co-located nodes stay distinct "
+    "and the inferred edge is marked so later operations can filter it.",
+    {
+        "nodes": [P("0 0", id="lower"), P("0 0", id="upper")],
+        "edges": [{"geometry": None, "from_id": "lower", "to_id": "upper"}],
+    },
+    infer_missing_geometry=True,
 )
 op(
     "from_topology",

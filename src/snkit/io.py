@@ -21,14 +21,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
 from snkit import _native
 from snkit.arrays import GEOM, ArrayNetwork, Frame, LineArray, PointArray, with_geometry
-from snkit.network import Network
+if TYPE_CHECKING:
+    from snkit.core import InferLines
 
 PathLike = Union[str, Path]
 Box = Sequence[float]
@@ -113,23 +114,74 @@ def plain(table: Any) -> Any:
     return table if schema.equals(table.schema) else table.cast(schema)
 
 
-def arrow_to_frame(data: Any, want: str, invalid: str = "raise", column: Optional[str] = None) -> Frame:
+def arrow_to_frame(
+    data: Any,
+    want: str,
+    invalid: str = "raise",
+    column: Optional[str] = None,
+    *,
+    infer: Optional[InferLines] = None,
+    inferred_column: str = "geometry_inferred",
+) -> Frame:
     """Read Arrow data into a Frame, decoding its geometry in the kernel.
 
     ``data`` is a table, a record batch reader, or anything else that offers
     an Arrow stream. Multi-part lines become a row for each part.
     """
-    from snkit.core import _refuse
+    from snkit.core import _infer_lines, _preserve_columns, _refuse
 
     table = _table(data)
-    name = geometry_field(table.schema, column)
-    coords, offsets, row, bad, rows = _native.read_geometry(table.select([name]), want, name)
-    _refuse(len(bad), want, invalid)
+    try:
+        name = geometry_field(table.schema, column)
+    except ValueError:
+        if infer is None or column is not None:
+            raise
+        missing = np.ones(len(table), dtype=bool)
+        attributes = _preserve_columns(_attribute_frame(table), (GEOM,))
+        lines = LineArray(np.empty((0, 2)), np.zeros(1, dtype=np.int64))
+        attributes, lines, row = _infer_lines(
+            attributes, lines, np.empty(0, dtype=np.int64), missing, infer, inferred_column
+        )
+        return with_geometry(attributes.iloc[row], lines, None)
+
+    source = table.select([name])
+    field = source.schema.field(name)
+    metadata = field.metadata or {}
+    encoding = _geo_metadata(table.schema).get("columns", {}).get(name, {}).get("encoding")
+    if EXTENSION.encode() not in metadata and isinstance(encoding, str):
+        # Native GeoParquet may declare the type only in the file metadata.
+        metadata = {**metadata, EXTENSION.encode(): f"geoarrow.{encoding.lower()}".encode()}
+        source = source.set_column(0, field.with_metadata(metadata), source[name])
+    coords, offsets, row, bad, rows = _native.read_geometry(source, want, name)
     attributes = plain(table.drop_columns([name] + _covering(table.schema, name)))
+    geometry = LineArray(coords, offsets) if want == "lines" else PointArray(coords)
+    if infer is not None and isinstance(geometry, LineArray):
+        missing = table[name].is_null().to_numpy(zero_copy_only=False)
+        _refuse(int((~missing[bad]).sum()), want, invalid)
+        if missing.any():
+            frame = _preserve_columns(_attribute_frame(attributes), (GEOM,))
+            frame, geometry, row = _infer_lines(frame, geometry, row, missing, infer, inferred_column)
+            return with_geometry(frame.iloc[row], geometry, _crs(table.schema, name))
+    else:
+        _refuse(len(bad), want, invalid)
+
+    if not attributes.num_columns:
+        return with_geometry(pd.DataFrame(index=range(len(row))), geometry, _crs(table.schema, name))
     if len(row) != rows or len(bad):
         attributes = attributes.take(row)
-    geometry = LineArray(coords, offsets) if want == "lines" else PointArray(coords)
-    return with_geometry(attributes.to_pandas(ignore_metadata=True), geometry, _crs(table.schema, name))
+    frame = _preserve_columns(_attribute_frame(attributes), (GEOM,))
+    return with_geometry(frame, geometry, _crs(table.schema, name))
+
+
+def _attribute_frame(table: Any) -> pd.DataFrame:
+    """Keep nullable integer attributes out of float64, notably caller IDs."""
+    pa = _pyarrow()
+    nullable_integer = {
+        column.type: pd.ArrowDtype(column.type)
+        for column in table.columns
+        if column.null_count and pa.types.is_integer(column.type)
+    }
+    return table.to_pandas(ignore_metadata=True, types_mapper=nullable_integer.get)  # type: ignore[no-any-return]
 
 
 def _covering(schema: Any, name: str) -> List[str]:
@@ -383,8 +435,8 @@ def read_network(nodes: Any, edges: Any, tolerance: float = 0) -> ArrayNetwork:
     data. The tables must have ``id``, and edges ``from_id`` and ``to_id``, as
     written by :meth:`snkit.ArrayNetwork.to_parquet` or :func:`snkit.build_network`.
     """
-    from snkit.core import from_topology
+    from snkit.arrays import to_arrays
+    from snkit.core import _from_topology
 
     opened = [read(item) if isinstance(item, (str, Path)) else item for item in (nodes, edges)]
-    network: Network = from_topology(opened[0], opened[1], tolerance)
-    return ArrayNetwork(network.nodes, network.edges)
+    return to_arrays(_from_topology(opened[0], opened[1], tolerance, preserve_ids=True))

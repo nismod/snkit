@@ -102,6 +102,8 @@ def stitch(
     tolerance: float = 0,
     on: Optional[str] = None,
     column: Optional[str] = "source",
+    *,
+    allow_many_to_one: bool = False,
 ) -> Network:
     """Join networks at the nodes they share.
 
@@ -114,11 +116,15 @@ def stitch(
         Nodes from different networks within this distance are the same node.
     on
         Instead of matching by position, nodes from different networks with
-        the same value in this column are the same node. Use ``"id"`` to
-        match on the ids the networks had before stitching. When a value
-        occurs in more than one source, all nodes with that value are joined.
+        the same value in this column are the same node. Use ``"id"`` when
+        the networks already share a topology ID space. For networks built
+        separately, use an attribute that identifies their shared nodes.
     column
         As for :func:`snkit.combine`.
+    allow_many_to_one
+        Join every node with a matching key, even when that key repeats
+        within one input. By default, such a cross-source match is ambiguous.
+        Keys present in just one source leave its nodes separate.
 
     Notes
     -----
@@ -156,6 +162,18 @@ def stitch(
                 raise KeyError(on)
             key = both.nodes[on]
         labels = groups_by_key(key.to_numpy(), side)
+        if not allow_many_to_one:
+            # Keep only groups matched across sources, including their first row.
+            matched = labels != np.arange(len(labels))
+            matched[labels[matched]] = True
+            members = pd.MultiIndex.from_arrays([labels[matched], side[matched]])
+            duplicates = members[members.duplicated()]
+            if len(duplicates):
+                group = duplicates[0][0]
+                raise ValueError(
+                    f"stitch key {key.iloc[group]!r} matches across sources and repeats within one input. "
+                    "Pass allow_many_to_one=True to join all matching nodes."
+                )
     take_first: Agg = {str(column): "first" for column in both.nodes.columns}
     merged, _ = _merge_groups(both, arrays, labels, "first", "move", tolerance, take_first)
     return relabel_components(merged, ID, source_column=column)

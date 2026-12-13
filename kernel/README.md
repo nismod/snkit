@@ -2,11 +2,13 @@
 
 The part of [snkit](https://github.com/nismod/snkit) that does the heavy work, in Rust.
 
-`snkit` finds what to change in a network by matching geometry, then applies exact edits
-to topology. The kernel sees only flat arrays - coordinates, offsets, positions - and no
-tables, attributes or geometry objects. It is compiled into the Python package as
-`snkit._native`; the Python code around it turns tables into arrays, calls the kernel, and
-moves attributes by the positions it returns.
+`snkit` finds what to change in a network by matching geometry, then applies
+exact edits to topology. The geometry routines work on flat arrays of
+coordinates, offsets, and positions. They are compiled into the Python
+package as `snkit._native`. The [2.0 architecture
+decisions](../docs/source/architecture.md) place high-level operation rules
+in Rust too, using Arrow tables for IDs, attributes, and lineage.
+`merge_nodes()` is the first operation moving to that interface.
 
 | Function | Does |
 | --- | --- |
@@ -50,10 +52,11 @@ assert_eq!(found.xy, vec![1.0, 1.0]);
 
 ## Releases
 
-The [package workflow](../.github/workflows/package.yml) builds native wheels and
-smoke-tests the installed Python package on Linux, macOS, and Windows. The
-package version is the `version` in `Cargo.toml`. The JavaScript and R
-[bindings](../bindings/) expose the kernel's array operations.
+The [package workflow](../.github/workflows/package.yml) builds native wheels
+and smoke-tests the installed Python package on Linux, macOS, and Windows.
+The package version is the `version` in `Cargo.toml`. The Rust dispatch
+interface and portable [conformance cases](../conformance/) remain
+available for testing future language adapters.
 
 ## Memory
 

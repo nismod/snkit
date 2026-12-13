@@ -10,6 +10,7 @@ which input features each output feature came from.
 
 from __future__ import annotations
 
+from numbers import Integral, Real
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -18,6 +19,7 @@ import pandas as pd
 from snkit import _kernel as K
 from snkit.core import (
     FROM,
+    GEOM,
     ID,
     TO,
     Agg,
@@ -36,8 +38,10 @@ from snkit.core import (
 )
 from snkit.match import (
     Condition,
+    _crossing_table,
     apply_condition,
     crossing_events,
+    match_nodes,
     node_edge_pairs,
     node_pairs,
 )
@@ -106,12 +110,14 @@ def _split(
     seg: Optional[K.IntArray] = None,
     extensive: Sequence[str] = (),
     xy: Optional[K.FloatArray] = None,
+    fraction: Optional[K.FloatArray] = None,
 ) -> Tuple[Network, Lineage]:
     """Cut edges at measures, putting an existing node at each cut.
 
     The edge is bent to pass exactly through the node. ``xy`` gives node
     coordinates where the nodes table of ``network`` has more nodes than
-    ``arrays`` knows about.
+    ``arrays`` knows about. When ``fraction`` is supplied, all cuts are explicit
+    interior positions ordered by segment and fraction.
     """
     xy = arrays.xy if xy is None else xy
     edge = np.asarray(edge, dtype=np.int64)
@@ -121,15 +127,22 @@ def _split(
         seg = arrays.locate(edge, measure)[0]
     else:
         seg = np.clip(seg, arrays.offsets[edge], arrays.offsets[edge + 1] - 2)
-    # a cut at an end that names the node already there changes nothing
-    no_op = ((measure <= 0) & (node == arrays.src[edge])) | (
-        (measure >= arrays.length[edge]) & (node == arrays.dst[edge])
-    )
-    order = np.lexsort((node, measure, seg, edge))
-    order = order[~no_op[order]]
-    edge, measure, node, seg = edge[order], measure[order], node[order], seg[order]
+    position = measure if fraction is None else fraction
+    order = np.lexsort((node, position, seg, edge))
+    if fraction is None:
+        # A cut at an end that names the node already there changes nothing.
+        no_op = ((measure <= 0) & (node == arrays.src[edge])) | (
+            (measure >= arrays.length[edge]) & (node == arrays.dst[edge])
+        )
+        order = order[~no_op[order]]
+    edge, position, node, seg = edge[order], position[order], node[order], seg[order]
     repeat = np.zeros(len(edge), dtype=bool)
-    repeat[1:] = (edge[1:] == edge[:-1]) & (node[1:] == node[:-1]) & (measure[1:] == measure[:-1])
+    repeat[1:] = (
+        (edge[1:] == edge[:-1])
+        & (node[1:] == node[:-1])
+        & (seg[1:] == seg[:-1])
+        & (position[1:] == position[:-1])
+    )
     edge, node, seg = edge[~repeat], node[~repeat], seg[~repeat]
     if len(edge) == 0:
         return network, identity_lineage(network)
@@ -151,7 +164,7 @@ def _split(
         pieces = np.bincount(parent, minlength=arrays.m)[parent]
         share = np.where(total > 0, length / np.where(total > 0, total, 1), 1 / pieces)
         for column in extensive:
-            table[column] = table[column].to_numpy(dtype=float) * share
+            table[column] = table[column].to_numpy(dtype=float, na_value=np.nan) * share
     edges = with_geometry(table, from_ragged(coords, offsets), network.edges.crs)
     lineage = Lineage(_pairs(arrays.node_ids, arrays.node_ids), _pairs(ids, arrays.edge_ids[parent]))
     return Network(network.nodes, edges), lineage
@@ -167,53 +180,19 @@ def _merge_groups(
     agg: Agg,
     max_spread: Optional[float] = None,
 ) -> Tuple[Network, Lineage]:
-    """Replace each group of nodes with one node"""
-    if position not in ("centroid", "first"):
-        raise ValueError("position must be 'centroid' or 'first'")
-    if geometry not in ("move", "extend"):
-        raise ValueError("geometry must be 'move' or 'extend'")
-    group, is_first = K.group_index(labels)
-    count = int(is_first.sum())
-    if count == arrays.n:
+    """Apply groups identified by another operation without searching again."""
+    from snkit._merge import merge_network
+
+    members = np.flatnonzero(labels != np.arange(arrays.n))
+    if not len(members):
         return network, identity_lineage(network)
-    xy = arrays.xy[is_first].copy()
-    if position == "centroid":
-        size = np.bincount(group, minlength=count)
-        many = size > 1
-        for axis in (0, 1):
-            mean = np.bincount(group, weights=arrays.xy[:, axis], minlength=count) / size
-            xy[many, axis] = mean[many]
-    spread = np.hypot(*(arrays.xy - xy[group]).T)
-    if max_spread is not None and len(spread) and spread.max() > max_spread:
-        raise ValueError(
-            f"merging would move a node {spread.max():g}, more than max_spread={max_spread:g}: "
-            "nodes are merged in chains, so use a smaller tolerance or merge in stages"
-        )
-
-    node_table = aggregate(network.nodes, group, count, agg)
-    node_ids = arrays.node_ids[is_first]
-    node_table[ID] = node_ids
-    nodes = with_geometry(node_table, PointArray(xy), network.nodes.crs)
-
-    src, dst = group[arrays.src], group[arrays.dst]
-    if geometry == "move":
-        coords = K.sync_ends(arrays.coords, arrays.offsets, xy, src, dst)
-        offsets = arrays.offsets
-    else:
-        coords, offsets = K.extend_ends(arrays.coords, arrays.offsets, xy, src, dst)
-    new_length = K.line_measures(coords, offsets)[2]
-    collapsed = (src == dst) & (arrays.src != arrays.dst)
-    collapsed &= (arrays.length <= tolerance) | (new_length == 0)
-    keep = ~collapsed
-    table = pd.DataFrame(network.edges).reset_index(drop=True)
-    table[FROM] = node_ids[src]
-    table[TO] = node_ids[dst]
-    edges = with_geometry(table[keep], from_ragged(coords, offsets)[keep], network.edges.crs)
-    lineage = Lineage(
-        _pairs(node_ids[group], arrays.node_ids),
-        _pairs(arrays.edge_ids[keep], arrays.edge_ids[keep]),
+    pairs = pd.DataFrame(
+        {"node_a": arrays.node_ids[labels[members]], "node_b": arrays.node_ids[members]}
     )
-    return Network(nodes, edges), lineage
+    rules = {column: rule for column, rule in (agg or {}).items() if column not in (ID, FROM, TO, GEOM)}
+    result = merge_network(network, tolerance, position, geometry, pairs, rules, max_spread, True)
+    assert isinstance(result, tuple)
+    return result
 
 
 def _cluster(xy: K.FloatArray, tolerance: float) -> Tuple[K.FloatArray, K.IntArray]:
@@ -281,15 +260,16 @@ def merge_nodes(
         suffixed ``_a`` and ``_b``) returning which pairs may merge.
     agg
         Rule per attribute column for merged nodes: ``"first"``, ``"sum"``,
-        ``"min"``, ``"max"``, ``"mean"``, ``"list"`` or a function. By default
-        a value is kept only if all members agree, and is otherwise null.
+        ``"min"``, ``"max"``, ``"mean"``, ``"list"``, ``"set"``, or a Python function.
+        The default is a first non-null value. Numeric reductions skip null
+        and NaN. List and set order is unspecified.
     max_spread
         Raise an error if merging would move any node further than this.
 
     Notes
     -----
-    The merged node keeps the id of its first member. An edge whose two ends
-    merge into one node is dropped if it was no longer than ``tolerance``.
+    The merged node keeps the id of its first member. Edges whose endpoints
+    merge are kept, including edges that become zero-length.
 
     Examples
     --------
@@ -303,13 +283,37 @@ def merge_nodes(
     >>> merged.edges[["from_id", "to_id"]].values.tolist()
     [[0, 1], [1, 3]]
     """
+    from snkit._merge import merge_network
+
     check_distance(network, tolerance)
-    arrays = Arrays(network)
-    pairs = node_pairs(arrays, tolerance)
-    pairs = _filtered(pairs, condition, network, arrays, {"a": ("node_a", "nodes"), "b": ("node_b", "nodes")})
-    labels = K.components(arrays.n, pairs["a"].to_numpy(), pairs["b"].to_numpy())
-    merged, lineage = _merge_groups(network, arrays, labels, position, geometry, tolerance, agg, max_spread)
-    return finish(merged, [lineage], return_lineage)
+    pairs = None if condition is None else match_nodes(network, tolerance, condition)
+    return merge_network(network, tolerance, position, geometry, pairs, agg, max_spread, return_lineage)
+
+
+@operation
+def merge_node_pairs(
+    network: Network,
+    pairs: Any,
+    *,
+    position: str = "centroid",
+    geometry: str = "move",
+    agg: Agg = None,
+    max_spread: Optional[float] = None,
+    return_lineage: bool = False,
+) -> Result:
+    """Merge the explicitly supplied node pairs.
+
+    Accepts a pandas or Arrow table with ``node_a`` and ``node_b`` topology IDs.
+    A filtered table from :func:`snkit.match_nodes` can be passed directly.
+    Pairs are applied to the supplied network as written, without a spatial
+    search. Connected chains of pairs form one group.
+
+    The remaining options match :func:`snkit.merge_nodes`.
+    """
+    from snkit._merge import merge_network
+
+    check_distance(network, max_spread)
+    return merge_network(network, 0.0, position, geometry, pairs, agg, max_spread, return_lineage)
 
 
 @operation
@@ -370,10 +374,83 @@ def link_nodes(
     return finish(out, [identity_lineage(network)], return_lineage)
 
 
+def _edit_table(rows: Any, required: Sequence[str], name: str) -> pd.DataFrame:
+    """Read a typed edit table without losing nullable unsigned IDs."""
+    if not isinstance(rows, pd.DataFrame):
+        if not hasattr(rows, "__arrow_c_stream__"):
+            raise TypeError(f"{name} must be a pandas DataFrame or an Arrow table or stream")
+        from snkit.io import _table
+
+        rows = _table(rows).to_pandas(ignore_metadata=True, types_mapper=pd.ArrowDtype)
+    if rows.columns.has_duplicates:
+        raise ValueError(f"{name} must have unique column names")
+    missing = [column for column in required if column not in rows]
+    if missing:
+        raise ValueError(f"{name} is missing columns: {', '.join(missing)}")
+    return rows
+
+
+def _edit_uint64(column: pd.Series) -> np.ndarray:
+    """Convert integral indices without wrapping negatives or rounding large IDs."""
+    error = f"{column.name} must contain non-negative integers"
+    if column.empty:
+        return np.empty(0, dtype=np.uint64)
+    if column.isna().any() or pd.api.types.is_bool_dtype(column.dtype):
+        raise ValueError(error)
+    if pd.api.types.is_integer_dtype(column.dtype):
+        if not pd.api.types.is_unsigned_integer_dtype(column.dtype) and (column < 0).any():
+            raise ValueError(error)
+    elif pd.api.types.is_float_dtype(column.dtype):
+        values = column.to_numpy(dtype=float)
+        if not np.all((values >= 0) & (values < 2**53) & (values == np.floor(values))):
+            raise ValueError(error)
+    else:
+        for value in column:
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+                raise ValueError(error)
+            if isinstance(value, Integral):
+                if not 0 <= value < 2**64:
+                    raise ValueError(error)
+            elif not (0 <= value < 2**53 and value == int(value)):
+                raise ValueError(error)
+    return column.to_numpy(dtype=np.uint64)
+
+
+def _edit_number(column: pd.Series) -> K.FloatArray:
+    error = f"{column.name} must contain finite numbers"
+    try:
+        values = column.to_numpy(dtype=float, na_value=np.nan)
+    except (TypeError, ValueError, OverflowError) as exception:
+        raise ValueError(error) from exception
+    if not np.isfinite(values).all():
+        raise ValueError(error)
+    return values
+
+
+def _edit_edge(arrays: Arrays, column: pd.Series) -> K.IntArray:
+    edge = pd.Index(arrays.edge_ids).get_indexer(_edit_uint64(column))
+    if (edge < 0).any():
+        raise ValueError(f"{column.name} refers to edge ids that are not in the network")
+    return edge.astype(np.int64, copy=False)
+
+
+def _edit_measure(arrays: Arrays, edge: K.IntArray, column: pd.Series) -> K.FloatArray:
+    measure = _edit_number(column)
+    if ((measure < 0) | (measure > arrays.length[edge])).any():
+        raise ValueError(f"{column.name} must lie within its edge")
+    return measure
+
+
+def _check_extensive(network: Network, extensive: Sequence[str]) -> None:
+    for column in extensive:
+        if column in (GEOM, ID, FROM, TO) or column not in network.edges:
+            raise ValueError(f"{column!r} is not an edge attribute that can be shared between pieces")
+
+
 @operation
 def split_edges(
     network: Network,
-    locations: pd.DataFrame,
+    locations: Any,
     tolerance: float = 0,
     extensive: Sequence[str] = (),
     return_lineage: bool = False,
@@ -383,7 +460,7 @@ def split_edges(
     Parameters
     ----------
     locations
-        Table with columns ``edge`` (id) and ``measure`` (distance along the
+        A pandas or Arrow table with columns ``edge`` (id) and ``measure`` (distance along the
         edge), and optionally ``node``: the id of an existing node to put at
         the cut, in which case the edge is bent to pass through it. Without a
         node, a new one is created on the line.
@@ -411,15 +488,15 @@ def split_edges(
     ['LINESTRING (0 0, 1 0)', 'LINESTRING (1 0, 4 0)']
     """
     check_distance(network, tolerance)
+    _check_extensive(network, extensive)
+    locations = _edit_table(locations, ("edge", "measure"), "locations")
     arrays = Arrays(network)
-    edge = pd.Index(arrays.edge_ids).get_indexer(locations["edge"].to_numpy())
-    if (edge < 0).any():
-        raise ValueError("locations refer to edge ids that are not in the network")
-    measure = locations["measure"].to_numpy(dtype=float)
+    edge = _edit_edge(arrays, locations["edge"])
+    measure = _edit_measure(arrays, edge, locations["measure"])
     node = np.full(len(edge), -1, dtype=np.int64)
     if "node" in locations.columns:
         given = locations["node"].notna().to_numpy()
-        found = pd.Index(arrays.node_ids).get_indexer(locations["node"][given].to_numpy())
+        found = pd.Index(arrays.node_ids).get_indexer(_edit_uint64(locations["node"][given]))
         if (found < 0).any():
             raise ValueError("locations refer to node ids that are not in the network")
         node[given] = found
@@ -610,6 +687,139 @@ def link_nodes_to_edges(
     return finish(out, [lineage], return_lineage)
 
 
+def _edit_crossing_side(
+    arrays: Arrays, crossings: pd.DataFrame, side: str
+) -> Tuple[K.IntArray, K.FloatArray, K.IntArray, K.FloatArray]:
+    edge = _edit_edge(arrays, crossings[f"edge_{side}"])
+    measure = _edit_measure(arrays, edge, crossings[f"measure_{side}"])
+    start = arrays.offsets[edge]
+    last = arrays.offsets[edge + 1] - 1
+    vertex_column, fraction_column = f"vertex_{side}", f"fraction_{side}"
+    if (vertex_column in crossings) != (fraction_column in crossings):
+        raise ValueError(f"{vertex_column} and {fraction_column} must be supplied together")
+    if vertex_column in crossings:
+        local = _edit_uint64(crossings[vertex_column])
+        fraction = _edit_number(crossings[fraction_column])
+        if (local > last - start).any() or ((fraction < 0) | (fraction > 1)).any():
+            raise ValueError(f"{vertex_column} and {fraction_column} must locate a point on the edge")
+        vertex = start + local.astype(np.int64)
+        if ((vertex == last) & (fraction != 0)).any():
+            raise ValueError(f"{fraction_column} must be zero at the last vertex")
+        vertex += fraction == 1
+        fraction = np.where(fraction == 1, 0.0, fraction)
+        if ((fraction != 0) & (arrays.seglen[vertex] == 0)).any():
+            raise ValueError(f"{fraction_column} must be zero on a zero-length segment")
+        if not np.allclose(arrays.place(vertex, fraction), measure, rtol=8 * np.finfo(float).eps, atol=0):
+            raise ValueError(f"measure_{side} does not agree with its vertex and fraction")
+    else:
+        if (arrays.length[edge] == 0).any():
+            raise ValueError(f"{vertex_column} and {fraction_column} are required on zero-length edges")
+        vertex, fraction, _ = arrays.locate(edge, measure)
+        vertex += fraction == 1
+        fraction = np.where(fraction == 1, 0.0, fraction)
+        at_start = measure == 0
+        at_end = measure == arrays.length[edge]
+        vertex = np.where(at_start, start, np.where(at_end, last, vertex))
+        fraction = np.where(at_start | at_end, 0.0, fraction)
+    return edge, measure, vertex, fraction
+
+
+def _crossing_groups(
+    edge: K.IntArray, vertex: K.IntArray, fraction: K.FloatArray
+) -> K.IntArray:
+    """Group rows connected by a common edge occurrence."""
+    places = np.rec.fromarrays([edge, vertex, fraction], names="edge,vertex,fraction")
+    unique, occurrence = np.unique(places, return_inverse=True)
+    a, b = np.split(occurrence, 2)
+    if np.any(a == b):
+        raise ValueError("each crossing must name two distinct edge locations")
+    labels = K.components(len(unique), a, b)
+    groups, _ = pd.factorize(labels[a], sort=False)
+    return groups.astype(np.int64, copy=False)
+
+
+def _apply_crossings(
+    network: Network,
+    arrays: Arrays,
+    crossings: pd.DataFrame,
+    extensive: Sequence[str],
+) -> Tuple[Network, Lineage]:
+    if crossings.empty:
+        return network, identity_lineage(network)
+    edge, measure, vertex, fraction = (
+        np.concatenate(sides) for sides in zip(
+            _edit_crossing_side(arrays, crossings, "a"),
+            _edit_crossing_side(arrays, crossings, "b"),
+        )
+    )
+    xy = np.column_stack([_edit_number(crossings[name]) for name in ("x", "y")])
+    rows = _crossing_groups(edge, vertex, fraction)
+    count = int(rows.max()) + 1
+    first = np.full(count, len(rows), dtype=np.int64)
+    np.minimum.at(first, rows, np.arange(len(rows)))
+    junction_xy = xy[first]
+    if np.any(xy != junction_xy[rows]):
+        raise ValueError("crossings that share an edge occurrence must agree on the junction coordinates")
+
+    group = np.tile(rows, 2)
+    end = arrays.end(edge, vertex, fraction)
+    endpoint = np.where(end == -1, arrays.src[edge], arrays.dst[edge])
+    fixed = end != 0
+    lowest = np.full(count, arrays.n, dtype=np.int64)
+    highest = np.full(count, -1, dtype=np.int64)
+    np.minimum.at(lowest, group[fixed], endpoint[fixed])
+    np.maximum.at(highest, group[fixed], endpoint[fixed])
+    anchored = highest >= 0
+    if (lowest[anchored] != highest[anchored]).any():
+        raise ValueError("crossings cannot join distinct existing endpoint nodes; merge the nodes separately")
+    if np.any(junction_xy[anchored] != arrays.xy[highest[anchored]]):
+        raise ValueError("junction coordinates must agree with the existing endpoint node")
+    fresh = junction_xy[~anchored]
+    highest[~anchored] = arrays.n + np.arange(len(fresh))
+    interior = ~fixed
+    out = _add_nodes(network, fresh)
+    return _split(
+        out, arrays, edge[interior], measure[interior], highest[group[interior]],
+        vertex[interior], extensive, np.concatenate([arrays.xy, fresh]), fraction[interior],
+    )
+
+
+@operation
+def apply_crossings(
+    network: Network,
+    crossings: Any,
+    extensive: Sequence[str] = (),
+    return_lineage: bool = False,
+) -> Result:
+    """Apply a pandas or Arrow table of crossing edits to the input network.
+
+    Each row names two edge IDs and the distances along them
+    (``edge_a``, ``measure_a``, ``edge_b``, ``measure_b``) and a shared
+    junction coordinate (``x``, ``y``). Optional edge-local ``vertex_a``
+    and ``fraction_a``, and their counterparts for side b, locate cuts more
+    precisely, including the endpoints of zero-length edges. These columns
+    are supplied by :func:`snkit.find_crossings`.
+
+    Rows that share the same location on the same edge form one junction.
+    Separate groups can have the same coordinates. A junction at an
+    endpoint uses that existing node. Conflicting existing endpoint IDs
+    must be merged separately. An interior edge is cut and bent through
+    the supplied junction coordinate.
+
+    Apply accepts caller-authored rows and does not search for crossings.
+    Measures and vertices refer to the network passed to this call.
+    ``extensive`` attributes are shared between cut pieces in proportion
+    to length. With ``return_lineage=True``, also return the input IDs of
+    the retained and split features.
+    """
+    _check_extensive(network, extensive)
+    crossings = _edit_table(
+        crossings, ("edge_a", "measure_a", "edge_b", "measure_b", "x", "y"), "crossings"
+    )
+    out, lineage = _apply_crossings(network, Arrays(network), crossings, extensive)
+    return finish(out, [lineage], return_lineage)
+
+
 @operation
 def split_edges_at_crossings(
     network: Network,
@@ -621,7 +831,9 @@ def split_edges_at_crossings(
     """Split edges where they cross, with a shared node at each crossing.
 
     Also splits an edge where another edge ends on it, and where an edge
-    crosses itself.
+    crosses itself. This helper may find new crossings after an edit and
+    repeat the search up to ten times. Use :func:`snkit.apply_crossings`
+    to apply selected rows in a single pass.
 
     Parameters
     ----------
@@ -664,6 +876,13 @@ def split_edges_at_crossings(
         )
         if len(events) == 0:
             break
+        if tolerance == 0:
+            edited, lineage = _apply_crossings(network, arrays, _crossing_table(arrays, events), extensive)
+            if edited is network:
+                break
+            network = edited
+            lineages.append(lineage)
+            continue
         side = {}
         for name in "ab":
             edge = events[f"edge_{name}"].to_numpy(dtype=np.int64)
@@ -918,6 +1137,27 @@ def duplicate_pairs(arrays: Arrays, tolerance: float, directed: bool = False) ->
     return a[same], b[same]
 
 
+def _retain_edges(network: Network, arrays: Arrays, keep: Any, return_lineage: bool) -> Result:
+    edges = with_geometry(network.edges[keep], arrays.lines[keep], network.edges.crs)
+    lineage = Lineage(
+        _pairs(arrays.node_ids, arrays.node_ids),
+        _pairs(arrays.edge_ids[keep], arrays.edge_ids[keep]),
+    )
+    return finish(Network(network.nodes, edges), [lineage], return_lineage)
+
+
+@operation
+def drop_zero_length_edges(network: Network, return_lineage: bool = False) -> Result:
+    """Remove edges with exactly zero XY length, keeping all nodes.
+
+    A zero-length edge may explicitly connect distinct nodes at the same
+    coordinates. Removing it can disconnect the network. A closed edge with
+    positive length is kept.
+    """
+    arrays = Arrays(network)
+    return _retain_edges(network, arrays, arrays.length != 0, return_lineage)
+
+
 @operation
 def drop_duplicate_edges(
     network: Network,
@@ -944,12 +1184,7 @@ def drop_duplicate_edges(
     _, later = duplicate_pairs(arrays, tolerance, directed)
     keep = np.ones(arrays.m, dtype=bool)
     keep[later] = False
-    edges = with_geometry(network.edges[keep], arrays.lines[keep], network.edges.crs)
-    lineage = Lineage(
-        _pairs(arrays.node_ids, arrays.node_ids),
-        _pairs(arrays.edge_ids[keep], arrays.edge_ids[keep]),
-    )
-    return finish(Network(network.nodes, edges), [lineage], return_lineage)
+    return _retain_edges(network, arrays, keep, return_lineage)
 
 
 @operation
@@ -979,7 +1214,9 @@ def label_components(network: Network, column: str = "component") -> Network:
 
 
 __all__ = [
+    "apply_crossings",
     "drop_duplicate_edges",
+    "drop_zero_length_edges",
     "label_components",
     "link_nodes",
     "link_nodes_to_edges",

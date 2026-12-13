@@ -225,6 +225,31 @@ def crossing_events(arrays: Lines, end_to_end: bool = False) -> pd.DataFrame:
     return events.sort_values(["edge_a", "measure_a", "edge_b", "measure_b"], kind="stable").reset_index(drop=True)
 
 
+def _crossing_table(arrays: Arrays, events: pd.DataFrame) -> pd.DataFrame:
+    """Translate the kernel's edge and vertex positions into public locations."""
+    side = {}
+    for name in "ab":
+        edge = events[f"edge_{name}"].to_numpy(dtype=np.int64)
+        side[name] = (
+            arrays.edge_ids[edge],
+            events[f"vertex_{name}"].to_numpy(dtype=np.int64) - arrays.offsets[edge],
+        )
+    return pd.DataFrame(
+        {
+            "edge_a": side["a"][0],
+            "measure_a": events["measure_a"].to_numpy(),
+            "edge_b": side["b"][0],
+            "measure_b": events["measure_b"].to_numpy(),
+            "x": events["x"].to_numpy(),
+            "y": events["y"].to_numpy(),
+            "vertex_a": side["a"][1],
+            "fraction_a": events["frac_a"].to_numpy(),
+            "vertex_b": side["b"][1],
+            "fraction_b": events["frac_b"].to_numpy(),
+        }
+    )
+
+
 def find_crossings(network: Network, condition: Condition = None) -> pd.DataFrame:
     """Find places where edges meet without a node.
 
@@ -233,7 +258,10 @@ def find_crossings(network: Network, condition: Condition = None) -> pd.DataFram
     ends of the stretch are reported.
 
     Returns a table with columns ``edge_a``, ``measure_a``, ``edge_b``,
-    ``measure_b`` (distance along each edge) and ``x``, ``y``.
+    ``measure_b`` (distance along each edge) and ``x``, ``y``. Each side
+    also gives a zero-based edge-local vertex and the fraction along its
+    outgoing segment. The last vertex has fraction zero. Pass selected
+    rows directly to :func:`snkit.apply_crossings`.
 
     Examples
     --------
@@ -241,21 +269,12 @@ def find_crossings(network: Network, condition: Condition = None) -> pd.DataFram
     >>> import snkit
     >>> network = snkit.from_edges(
     ...     [LineString([(0, 0), (2, 0)]), LineString([(1, -1), (1, 1)])])
-    >>> snkit.find_crossings(network).values.tolist()
+    >>> matches = snkit.find_crossings(network)
+    >>> matches[["edge_a", "measure_a", "edge_b", "measure_b", "x", "y"]].values.tolist()
     [[0.0, 1.0, 1.0, 1.0, 1.0, 0.0]]
     """
     arrays = Arrays(network)
-    events = crossing_events(arrays)
-    matches = pd.DataFrame(
-        {
-            "edge_a": arrays.edge_ids[events["edge_a"].to_numpy(dtype=np.int64)],
-            "measure_a": events["measure_a"].to_numpy(),
-            "edge_b": arrays.edge_ids[events["edge_b"].to_numpy(dtype=np.int64)],
-            "measure_b": events["measure_b"].to_numpy(),
-            "x": events["x"].to_numpy(),
-            "y": events["y"].to_numpy(),
-        }
-    )
+    matches = _crossing_table(arrays, crossing_events(arrays))
     return apply_condition(matches, condition, network, {"edge_a": "edges", "edge_b": "edges"})
 
 

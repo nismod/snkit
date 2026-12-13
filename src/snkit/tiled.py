@@ -51,10 +51,11 @@ from snkit.match import crossing_events
 
 ROW = "__row"
 _NETWORK_FILES = ("nodes.parquet", "edges.parquet")
+_LINEAGE_FILES = ("node_lineage.parquet", "edge_lineage.parquet")
 
 
-def _check_destination(destination: Path, *sources: Path) -> None:
-    for name in _NETWORK_FILES:
+def _check_destination(destination: Path, *sources: Path, files: Tuple[str, ...] = _NETWORK_FILES) -> None:
+    for name in files:
         output = destination / name
         for source in sources:
             if output.resolve() == source.resolve() or (
@@ -64,8 +65,8 @@ def _check_destination(destination: Path, *sources: Path) -> None:
 
 
 @contextmanager
-def _stage_network(destination: Path) -> Iterator[Path]:
-    """Finish writing both Parquet files before replacing either destination file."""
+def _stage_network(destination: Path, files: Tuple[str, ...] = _NETWORK_FILES) -> Iterator[Path]:
+    """Finish writing the Parquet files before replacing the destination files."""
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".snkit-output-", dir=destination) as folder:
         staging = Path(folder)
@@ -75,17 +76,17 @@ def _stage_network(destination: Path) -> Iterator[Path]:
         lock.mkdir()
         installed = []
         try:
-            for name in _NETWORK_FILES:
+            for name in files:
                 output = destination / name
                 if output.is_dir():
                     raise IsADirectoryError(output)
                 if output.exists() or output.is_symlink():
                     output.replace(lock / name)
-            for name in _NETWORK_FILES:
+            for name in files:
                 (staging / name).replace(destination / name)
                 installed.append(name)
         except BaseException:
-            for name in _NETWORK_FILES:
+            for name in files:
                 previous = lock / name
                 if previous.exists() or previous.is_symlink():
                     previous.replace(destination / name)
@@ -93,7 +94,7 @@ def _stage_network(destination: Path) -> Iterator[Path]:
                     (destination / name).unlink()
             raise
         else:
-            for name in _NETWORK_FILES:
+            for name in files:
                 (lock / name).unlink(missing_ok=True)
         finally:
             # If restoring a file failed, keep its backup available for recovery.
@@ -164,6 +165,8 @@ class Built:
     edge_count: int
     tiles: int
     largest_tile: int
+    node_lineage: Optional[Path] = None
+    edge_lineage: Optional[Path] = None
 
     def read(self, bbox: Optional[Any] = None) -> Any:
         """Read the network, or the part of it in a bounding box, into memory
@@ -223,14 +226,46 @@ class _Reservoir:
 class _Scratch:
     """Record batches written to scratch files under a key, to be read back by key"""
 
-    def __init__(self, directory: Path, limit: int):
+    def __init__(
+        self,
+        directory: Path,
+        limit: int,
+        *,
+        byte_limit: Optional[int] = None,
+        buffer_limit: Optional[int] = None,
+    ):
         self.directory, self.limit = directory, limit
         self.waiting: Dict[Any, List[Any]] = {}
         self.rows = 0
         self.files = 0
+        self.byte_limit = byte_limit
+        self.buffer_limit = buffer_limit
+        self.disk_bytes = 0
+        self.buffer_bytes = 0
+
+    def _write(self, path: Path, table: Any) -> None:
+        import pyarrow as pa
+
+        if self.byte_limit is not None:
+            # Count the encoded IPC bytes, including schema and footer.
+            sink = pa.MockOutputStream()
+            with pa.ipc.new_file(sink, table.schema) as writer:
+                writer.write_table(table)
+            size = sink.size()
+            if self.disk_bytes + size > self.byte_limit:
+                raise MemoryError(f"tiled merge exceeds scratch_limit={self.byte_limit} bytes")
+            self.disk_bytes += size
+        with pa.ipc.new_file(path, table.schema) as writer:
+            writer.write_table(table)
 
     def add(self, kind: str, tile: int, table: Any) -> None:
         if len(table):
+            if self.buffer_limit is not None:
+                if table.nbytes > self.buffer_limit:
+                    raise MemoryError("tiled merge exceeds memory_limit while buffering a scratch batch")
+                if self.buffer_bytes + table.nbytes > self.buffer_limit:
+                    self.flush()
+                self.buffer_bytes += table.nbytes
             self.waiting.setdefault((kind, tile), []).append(table)
             self.rows += len(table)
             if self.rows >= self.limit:
@@ -243,32 +278,34 @@ class _Scratch:
             folder = self.directory / kind / str(tile)
             folder.mkdir(parents=True, exist_ok=True)
             table = pa.concat_tables(tables)
-            with pa.ipc.new_file(folder / f"{self.files}.arrow", table.schema) as writer:
-                writer.write_table(table)
+            self._write(folder / f"{self.files:012d}.arrow", table)
         self.files += 1
-        self.waiting, self.rows = {}, 0
+        self.waiting, self.rows, self.buffer_bytes = {}, 0, 0
 
     def put(self, kind: str, tile: int, name: str, table: Any) -> None:
         """Write a table at once, under a name that only the caller uses (so safe from several threads)"""
-        import pyarrow as pa
-
         if len(table):
             folder = self.directory / kind / str(tile)
             folder.mkdir(parents=True, exist_ok=True)
-            with pa.ipc.new_file(folder / f"{name}.arrow", table.schema) as writer:
-                writer.write_table(table)
+            self._write(folder / f"{name}.arrow", table)
 
-    def read(self, kind: str, tile: int) -> Optional[Any]:
+    def read(self, kind: str, tile: int, byte_limit: Optional[int] = None) -> Optional[Any]:
         import pyarrow as pa
 
         folder = self.directory / kind / str(tile)
         if not folder.exists():
             return None
-        tables = [pa.ipc.open_file(path).read_all() for path in sorted(folder.iterdir())]
+        paths = sorted(folder.iterdir())
+        if byte_limit is not None and sum(path.stat().st_size for path in paths) > byte_limit:
+            raise MemoryError(f"tiled merge exceeds memory_limit loading {kind} partition {tile}")
+        tables = [pa.ipc.open_file(path).read_all() for path in paths]
         return pa.concat_tables(tables).combine_chunks()
 
     def discard(self, kind: str, tile: int) -> None:
-        shutil.rmtree(self.directory / kind / str(tile), ignore_errors=True)
+        folder = self.directory / kind / str(tile)
+        if self.byte_limit is not None and folder.exists():
+            self.disk_bytes -= sum(path.stat().st_size for path in folder.iterdir())
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def _normalise(batch: Any, name: str, invalid: str, first_row: int) -> Tuple[Any, Any, Any]:
@@ -772,58 +809,280 @@ def label_components(network: Any, destination: Any, column: str = "component") 
     return Built(nodes, edges, node_count, edge_count, built.tiles, built.largest_tile)
 
 
-def _pairs_in(tile: int, tiling: Tiling, scratch: _Scratch, tolerance: float) -> Optional[Any]:
-    """Pairs of near nodes that it falls to one tile to report"""
-    table = scratch.read("near", tile)
+class _MergeBudget:
+    """Account for persistent arrays and bound each stage's working batches."""
+
+    def __init__(self, count: int, memory_limit: Optional[int], scratch_limit: Optional[int]):
+        for name, value in (("memory_limit", memory_limit), ("scratch_limit", scratch_limit)):
+            if value is not None and (
+                not isinstance(value, (int, np.integer)) or isinstance(value, bool) or value <= 0
+            ):
+                raise ValueError(f"{name} must be a positive number of bytes")
+        # IDs, sorted-ID index, union-find, output coordinates, and numpy
+        # temporaries used to construct this state.
+        state_bytes = 64 * count
+        if memory_limit is not None and state_bytes >= memory_limit:
+            raise MemoryError(
+                f"tiled merge exceeds memory_limit={memory_limit} bytes for {count:,} nodes "
+                f"(estimated global state {state_bytes:,} bytes, before reading batches)"
+            )
+        self.working = None if memory_limit is None else memory_limit - state_bytes
+        self.scratch_limit = scratch_limit
+
+    def share(self, divisor: int) -> Optional[int]:
+        return None if self.working is None else self.working // divisor
+
+    def require(self, size: int, stage: str) -> None:
+        if self.working is not None and size > self.working:
+            raise MemoryError(f"tiled merge exceeds memory_limit while {stage} (estimated {size:,} working bytes)")
+
+    def batch_rows(self, width: int = 256) -> int:
+        rows = self.share(width)
+        return 65_536 if rows is None else min(65_536, max(1, rows))
+
+
+def _merge_batches(
+    path: Path, budget: _MergeBudget, *, rows: Optional[int] = None, columns: Optional[List[str]] = None
+) -> Iterator[Any]:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with pq.ParquetFile(path) as file:
+        for batch in file.iter_batches(batch_size=rows or budget.batch_rows(), columns=columns, use_threads=False):
+            budget.require(6 * batch.nbytes, f"reading {path.name}")
+            yield pa.Table.from_batches([batch])
+
+
+def _merge_ids(table: Any, name: str) -> Any:
+    import pyarrow as pa
+
+    values = table[name]
+    if not pa.types.is_integer(values.type) or values.null_count:
+        raise ValueError(f"{name} must contain non-null, non-negative integer ids")
+    return values.cast(pa.uint64()).to_numpy()
+
+
+def _merge_geometry(table: Any, kind: str) -> Tuple[Any, Any]:
+    coords, offsets, _, bad, _ = _native.read_geometry(table.select([GEOM]), kind, GEOM)
+    if len(bad) or len(offsets) != len(table) + 1:
+        raise ValueError(f"expected one usable geometry per row in the {kind} table")
+    return coords, offsets
+
+
+def _node_ids_and_tiles(built: Built, max_tile_nodes: int, budget: _MergeBudget) -> Tuple[Any, Tiling]:
+    ids = np.empty(built.node_count, dtype=np.uint64)
+    sample_size = budget.share(256)
+    sample = _Reservoir(200_000 if sample_size is None else min(200_000, max(1, sample_size)))
+    start = 0
+    for table in _merge_batches(built.nodes, budget, columns=[ID, GEOM]):
+        stop = start + len(table)
+        if stop > len(ids):
+            raise ValueError("node count changed after opening the network")
+        ids[start:stop] = _merge_ids(table, ID)
+        xy, _ = _merge_geometry(table, "points")
+        sample.add(xy)
+        start = stop
+    if start != len(ids):
+        raise ValueError("node count changed after opening the network")
+    return ids, Tiling.plan(sample.xy, len(ids), max_tile_nodes)
+
+
+def _near_components_in(
+    tile: int, scratch: _Scratch, tolerance: float, byte_limit: Optional[int]
+) -> Optional[Tuple[Any, Any]]:
+    """Return a local spanning forest as pairs of global row positions."""
+    table = scratch.read("near", tile, byte_limit)
     scratch.discard("near", tile)
     if table is None:
         return None
-    ids = table[ID].to_numpy()
+    rows = table[ROW].to_numpy()
     xy = np.column_stack([table["x"].to_numpy(), table["y"].to_numpy()])
-    a, b = K.point_pairs(xy, tolerance)
-    low = np.where(ids[a] < ids[b], a, b)
-    mine = tiling.owners(xy[low]) == tile
-    a, b = a[mine], b[mine]
-    return pd.DataFrame({"a": ids[a], "b": ids[b], "ax": xy[a, 0], "ay": xy[a, 1], "bx": xy[b, 0], "by": xy[b, 1]})
+    local = _native.point_components(xy, tolerance)
+    linked = local != np.arange(len(local))
+    return rows[linked], rows[local[linked]]
 
 
-def _near_pairs(built: Built, tolerance: float, max_tile_nodes: int, scratch: _Scratch, workers: int) -> Any:
-    """Pairs of nodes within tolerance of each other, found tile by tile.
-
-    Tiles overlap by the tolerance: a node is given to every tile within
-    tolerance of it, and a pair is reported by the tile that the node with
-    the lower id lies in, so each pair is found once.
-    """
+def _merge_groups_on_disk(
+    built: Built,
+    tiling: Tiling,
+    scratch: _Scratch,
+    tolerance: float,
+    workers: int,
+    budget: _MergeBudget,
+) -> Any:
     import pyarrow as pa
 
-    groups = sio.parquet_row_groups(built.nodes)
-    if _sorted_in_space(groups):
-        tiling = Tiling.plan(_sample_from_statistics(groups), built.node_count, max_tile_nodes)
-    else:
-        sample = _Reservoir()
-        for table in _row_groups(built.nodes):
-            sample.add(_native.read_geometry(table.select([GEOM]), "points", GEOM)[0])
-        tiling = Tiling.plan(sample.xy, built.node_count, max_tile_nodes)
-
-    for table in _row_groups(built.nodes):
-        if not len(table):
-            continue
-        xy = _native.read_geometry(table.select([GEOM]), "points", GEOM)[0]
-        ids = table[ID].to_numpy().astype(np.int64)
+    # Each near pair occurs together in at least one tile. Duplicate links
+    # across overlapping tiles are harmless after unioning their short forests.
+    parent = np.arange(built.node_count, dtype=np.uint32)
+    start = 0
+    # Limit worst-case expansion if one batch reaches every tile.
+    rows = budget.batch_rows(width=max(256, 96 * tiling.count))
+    for table in _merge_batches(built.nodes, budget, rows=rows, columns=[GEOM]):
+        xy, _ = _merge_geometry(table, "points")
+        budget.require(96 * len(xy) * tiling.count, "partitioning node halos")
         row, tile = tiling.reaches(np.column_stack([xy - tolerance, xy + tolerance]))
         order = np.argsort(tile, kind="stable")
         row, tile = row[order], tile[order]
-        first = np.concatenate([[0], np.flatnonzero(np.diff(tile)) + 1, [len(tile)]])
-        for start, end in zip(first[:-1], first[1:]):
-            chosen = row[start:end]
-            scratch.add("near", int(tile[start]), pa.table({ID: ids[chosen], "x": xy[chosen, 0], "y": xy[chosen, 1]}))
+        parts = np.split(np.arange(len(tile)), np.flatnonzero(np.diff(tile)) + 1)
+        for part in parts:
+            if len(part):
+                chosen = row[part]
+                scratch.add(
+                    "near",
+                    int(tile[part[0]]),
+                    pa.table({ROW: start + chosen, "x": xy[chosen, 0], "y": xy[chosen, 1]}),
+                )
+        start += len(table)
     scratch.flush()
 
+    # Allow for decoding, indexing and up to two queued tasks per worker.
+    tile_limit = budget.share(4 * max(1, 2 * workers))
     with _Pool(workers) as pool:
-        each = pool.in_order(_pairs_in, tiling.count, tiling, scratch, tolerance)
-        found = [pairs for pairs in each if pairs is not None and len(pairs)]
-    columns = ["a", "b", "ax", "ay", "bx", "by"]
-    return pd.concat(found, ignore_index=True) if found else pd.DataFrame({c: [] for c in columns})
+        for links in pool.in_order(_near_components_in, tiling.count, scratch, tolerance, tile_limit):
+            if links is not None:
+                _native.components_link(parent, *links)
+    _native.components_settle(parent)
+    return parent
+
+
+def _spill_node_groups(
+    built: Built, parent: Any, scratch: _Scratch, width: int, group_field: str, budget: _MergeBudget
+) -> None:
+    import pyarrow as pa
+
+    start = 0
+    for table in _merge_batches(built.nodes, budget):
+        stop = start + len(table)
+        groups = parent[start:stop]
+        cohort = groups // width
+        order = np.argsort(cohort, kind="stable")
+        parts = np.split(order, np.flatnonzero(np.diff(cohort[order])) + 1)
+        for part in parts:
+            if len(part):
+                scratch.add(
+                    "groups",
+                    int(cohort[part[0]]),
+                    table.take(pa.array(part)).append_column(group_field, pa.array(groups[part])),
+                )
+        start = stop
+    scratch.flush()
+
+
+def _merged_node_batches(
+    scratch: _Scratch,
+    cohorts: int,
+    group_field: str,
+    places: Any,
+    position: str,
+    agg: Dict[str, str],
+    max_spread: Optional[float],
+    crs: Any,
+    budget: _MergeBudget,
+) -> Iterator[Any]:
+    import pyarrow as pa
+
+    for cohort in range(cohorts):
+        # All attributes for a group go to the same cohort, so reducers such
+        # as list/set see the whole group regardless of spatial partitioning.
+        table = scratch.read("groups", cohort, budget.share(8))
+        if table is None:
+            continue
+        scratch.discard("groups", cohort)
+        roots, first, group, count = np.unique(
+            table[group_field].to_numpy(), return_index=True, return_inverse=True, return_counts=True
+        )
+        xy, _ = _merge_geometry(table, "points")
+        merged_xy = xy[first].copy()
+        if position == "centroid":
+            multi = count > 1
+            for axis in (0, 1):
+                totals = np.bincount(group, weights=xy[:, axis], minlength=len(roots))
+                merged_xy[multi, axis] = totals[multi] / count[multi]
+        if max_spread is not None:
+            spread = np.hypot(*(xy - merged_xy[group]).T)
+            if len(spread) and spread.max() > max_spread:
+                raise ValueError(f"merging would move a node {spread.max():g}, more than max_spread={max_spread:g}")
+        places[roots] = merged_xy
+
+        attrs = table.select([c for c in table.column_names if c not in (*RESERVED, GEOM, group_field)])
+        if attrs.num_columns:
+            capsule = _native.reduce_attributes(attrs, group, len(roots), agg)
+            attrs = pa.RecordBatchReader._import_from_c_capsule(capsule).read_all()
+        geometry, field = sio.geometry_array(PointArray(merged_xy), "separated", crs)
+        ids = pa.array(_merge_ids(table, ID)[first])
+        fields = [pa.field(ID, pa.uint64()), *attrs.schema, field]
+        arrays = [ids, *attrs.columns, geometry]
+        metadata = {b"geo": sio.geo_metadata("points", crs)}
+        yield pa.Table.from_arrays(arrays, schema=pa.schema(fields, metadata=metadata))
+
+
+def _write_merged_edges(
+    built: Built,
+    path: Path,
+    node_ids: Any,
+    parent: Any,
+    places: Any,
+    geometry: str,
+    budget: _MergeBudget,
+) -> int:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    order = np.argsort(node_ids)
+    sorted_ids = node_ids[order]
+
+    def endpoints(table: Any, name: str) -> Any:
+        ids = _merge_ids(table, name)
+        found = np.searchsorted(sorted_ids, ids)
+        if (found >= len(sorted_ids)).any() or (sorted_ids[found] != ids).any():
+            raise ValueError("edges refer to node ids that are not in the nodes table")
+        return parent[order[found]].astype(np.int64)
+
+    with pq.ParquetFile(built.edges) as file:
+        schema = file.schema_arrow
+    crs = sio._crs(schema, GEOM)
+    empty = LineArray(np.empty((0, 2), dtype=float), np.zeros(1, dtype=np.int64))
+    _, geom_field = sio.geometry_array(empty, "separated", crs)
+    fields = [
+        geom_field if field.name == GEOM else
+        field.with_type(pa.uint64()) if field.name in RESERVED else field
+        for field in schema
+    ]
+    schema = pa.schema(fields, metadata={b"geo": sio.geo_metadata("lines", crs)})
+    with pq.ParquetWriter(path, schema) as writer:
+        rows = 0
+        for table in _merge_batches(built.edges, budget):
+            coords, offsets = _merge_geometry(table, "lines")
+            src, dst = endpoints(table, FROM), endpoints(table, TO)
+            if geometry == "move":
+                coords = K.sync_ends(coords, offsets, places, src, dst)
+            else:
+                coords, offsets = K.extend_ends(coords, offsets, places, src, dst)
+            geoms, _ = sio.geometry_array(LineArray(coords, offsets), "separated", crs)
+            changed = {FROM: pa.array(node_ids[src]), TO: pa.array(node_ids[dst]), GEOM: geoms}
+            columns = [changed[field.name] if field.name in changed else table[field.name] for field in schema]
+            writer.write_table(pa.Table.from_arrays(columns, schema=schema))
+            rows += len(table)
+    return rows
+
+
+def _write_merge_lineage(built: Built, staging: Path, node_ids: Any, parent: Any, budget: _MergeBudget) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    schema = pa.schema([pa.field(ID, pa.uint64()), pa.field("parent_id", pa.uint64())])
+    step = budget.batch_rows()
+    with pq.ParquetWriter(staging / _LINEAGE_FILES[0], schema) as writer:
+        for start in range(0, len(node_ids), step):
+            stop = min(start + step, len(node_ids))
+            writer.write_table(pa.Table.from_arrays(
+                [pa.array(node_ids[parent[start:stop]]), pa.array(node_ids[start:stop])], schema=schema
+            ))
+    with pq.ParquetWriter(staging / _LINEAGE_FILES[1], schema) as writer:
+        for table in _merge_batches(built.edges, budget, columns=[ID]):
+            ids = pa.array(_merge_ids(table, ID))
+            writer.write_table(pa.Table.from_arrays([ids, ids], schema=schema))
 
 
 def merge_nodes(
@@ -834,95 +1093,100 @@ def merge_nodes(
     position: str = "centroid",
     workdir: Optional[Any] = None,
     workers: int = 1,
+    *,
+    geometry: str = "move",
+    agg: Optional[Dict[str, str]] = None,
+    max_spread: Optional[float] = None,
+    memory_limit: Optional[int] = None,
+    scratch_limit: Optional[int] = None,
+    return_lineage: bool = False,
 ) -> Built:
-    """Merge nodes of a network on disk that are within ``tolerance`` of each
-    other, as :func:`snkit.merge_nodes` does in memory.
+    """Merge nearby nodes file to file, keeping zero-length edges.
 
-    Writes new ``nodes.parquet`` and ``edges.parquet`` in ``destination``.
-    The output paths must differ from the input paths.
-    Nodes are merged in chains. The merged node keeps the lowest id of its
-    members and their attributes, and sits at their centroid, or with
-    ``position="first"`` where the member with the lowest id was. Ends of edges move with their
-    nodes; an edge whose two ends merge into one node is dropped if it was no
-    longer than the tolerance.
+    The first input node in each group supplies its id. The merged position
+    is its centroid or the first node's position. Edge ends move to the
+    merged position, or extend to it with `geometry="extend"`.
 
-    Near nodes are found tile by tile, in tiles of about ``max_tile_nodes``
-    that overlap by the tolerance. What is then held in memory is only the
-    nodes that are to be merged, while both files are rewritten a row group
-    at a time.
+    Supply portable attribute reducers by column with `agg`. The default
+    keeps the first non-null value. Arbitrary Python callables are available
+    only for in-memory merges. `max_spread` limits how far any node may move.
+
+    Tiles spill nearby-node work to Arrow IPC files in `workdir`. Tile-local
+    forests are consumed one at a time, and only dense per-node state is
+    retained across tiles. Node attributes to reduce are spilled in cohorts;
+    an individual cohort, even a single oversized group, must fit in memory.
+    `memory_limit` checks estimated global state and working batches in bytes.
+    It is not a process RSS cap. `scratch_limit` caps live IPC scratch bytes;
+    completed output files are excluded. Both budgets default to unlimited.
+
+    Writes new GeoParquet files in `destination`, which must differ from the
+    source. With `return_lineage=True`, `Built.node_lineage` and
+    `Built.edge_lineage` point to Parquet `id,parent_id` tables. The caller
+    controls publication of the completed files to readers.
     """
-    import pyarrow as pa
+    import pyarrow.parquet as pq
 
+    if not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("tolerance must be a finite, non-negative distance")
     if position not in ("centroid", "first"):
         raise ValueError("position must be 'centroid' or 'first'")
+    if geometry not in ("move", "extend"):
+        raise ValueError("geometry must be 'move' or 'extend'")
+    if max_spread is not None and (not np.isfinite(max_spread) or max_spread < 0):
+        raise ValueError("max_spread must be a finite, non-negative distance")
+    if max_tile_nodes < 1 or workers < 1:
+        raise ValueError("max_tile_nodes and workers must be positive")
+    if agg is not None and any(not isinstance(rule, str) for rule in agg.values()):
+        raise ValueError("tiled merge requires named attribute reducers")
+    agg = {} if agg is None else agg
+
     built = open_network(network)
+    if built.node_count > np.iinfo(np.uint32).max:
+        raise MemoryError("tiled merge requires at most 2^32 - 1 nodes for its dense union-find")
     destination = Path(destination)
-    _check_destination(destination, built.nodes, built.edges)
-    crs = sio._crs(sio.read_parquet(built.nodes).schema, GEOM)
+    files = _NETWORK_FILES + (_LINEAGE_FILES if return_lineage else ())
+    _check_destination(destination, built.nodes, built.edges, files=files)
+    budget = _MergeBudget(built.node_count, memory_limit, scratch_limit)
+    with pq.ParquetFile(built.nodes) as file:
+        schema = file.schema_arrow
+    crs = sio._crs(schema, GEOM)
     if tolerance and crs is not None and crs.is_geographic:
         raise ValueError("this network has a geographic CRS, so a distance would be in degrees: reproject first")
-    scratch_dir = Path(tempfile.mkdtemp(prefix="snkit-", dir=workdir))
-    try:
-        pairs = _near_pairs(built, tolerance, max_tile_nodes, _Scratch(scratch_dir, 4 * max_tile_nodes), workers)
-    finally:
-        shutil.rmtree(scratch_dir, ignore_errors=True)
 
-    # the nodes that take part in a merge, their groups, and where each group's node will sit
-    ends = pd.DataFrame(
-        {
-            ID: np.concatenate([pairs["a"], pairs["b"]]).astype(np.int64),
-            "x": np.concatenate([pairs["ax"], pairs["bx"]]),
-            "y": np.concatenate([pairs["ay"], pairs["by"]]),
-        }
-    ).drop_duplicates(ID)
-    ends = ends.sort_values(ID, ignore_index=True)
-    involved = pd.Index(ends[ID])
-    labels = K.components(len(ends), involved.get_indexer(pairs["a"]), involved.get_indexer(pairs["b"]))
-    keeper = ends[ID].to_numpy()[labels]  # sorted by id, so the label is the member with the lowest id
-    place = ends[["x", "y"]].to_numpy()[labels]
-    if position == "centroid" and len(ends):
-        place = ends.groupby(labels)[["x", "y"]].transform("mean").to_numpy()
-    merged_away = pa.array(ends[ID].to_numpy()[keeper != ends[ID].to_numpy()])
+    node_ids, tiling = _node_ids_and_tiles(built, max_tile_nodes, budget)
+    if len(np.unique(node_ids)) != len(node_ids):
+        raise ValueError("node ids must be unique")
+    with tempfile.TemporaryDirectory(prefix="snkit-", dir=workdir) as folder:
+        scratch = _Scratch(Path(folder), 4 * max_tile_nodes,
+                           byte_limit=budget.scratch_limit, buffer_limit=budget.share(4))
+        parent = _merge_groups_on_disk(built, tiling, scratch, tolerance, workers, budget)
 
-    def change_nodes(table: Any) -> Any:
-        table = table.filter(pa.compute.invert(pa.compute.is_in(table[ID], value_set=merged_away.cast(table[ID].type))))
-        xy = _native.read_geometry(table.select([GEOM]), "points", GEOM)[0].copy()
-        which = involved.get_indexer(table[ID].to_numpy().astype(np.int64))
-        xy[which >= 0] = place[which[which >= 0]]
-        geometry, field = sio.geometry_array(PointArray(xy), "separated")
-        return table.set_column(
-            table.schema.get_field_index(GEOM), table.schema.field(GEOM), geometry.cast(table.schema.field(GEOM).type)
-        )
+    node_count = int(np.count_nonzero(parent == np.arange(len(parent), dtype=np.uint32)))
+    with _stage_network(destination, files) as staging:
+        if node_count == len(node_ids):
+            shutil.copyfile(built.nodes, staging / _NETWORK_FILES[0])
+            shutil.copyfile(built.edges, staging / _NETWORK_FILES[1])
+            edge_count = built.edge_count
+        else:
+            places = np.empty((len(node_ids), 2), dtype=float)
+            group_field = "__snkit_merge_group"
+            while group_field in schema.names:
+                group_field += "_"
+            width = min(max_tile_nodes, budget.batch_rows())
+            cohorts = (len(node_ids) + width - 1) // width
+            with tempfile.TemporaryDirectory(prefix="snkit-", dir=workdir) as folder, ExitStack() as writers:
+                scratch = _Scratch(Path(folder), 4 * width,
+                                   byte_limit=budget.scratch_limit, buffer_limit=budget.share(4))
+                _spill_node_groups(built, parent, scratch, width, group_field, budget)
+                writer = None
+                for table in _merged_node_batches(scratch, cohorts, group_field, places, position, agg,
+                                                  max_spread, crs, budget):
+                    writer = writer or writers.enter_context(pq.ParquetWriter(staging / _NETWORK_FILES[0], table.schema))
+                    writer.write_table(table)
+            edge_count = _write_merged_edges(built, staging / _NETWORK_FILES[1], node_ids, parent, places, geometry, budget)
+        if return_lineage:
+            _write_merge_lineage(built, staging, node_ids, parent, budget)
 
-    def change_edges(table: Any) -> Any:
-        coords, offsets, _, _, _ = _native.read_geometry(table.select([GEOM]), "lines", GEOM)
-        coords = coords.copy()
-        length = K.line_measures(coords, offsets)[2]
-        ends_now = {}
-        for key, vertex in ((FROM, offsets[:-1]), (TO, offsets[1:] - 1)):
-            ids = table[key].to_numpy().astype(np.int64)
-            which = involved.get_indexer(ids)
-            moved = which >= 0
-            coords[vertex[moved]] = place[which[moved]]
-            now = ids.copy()
-            now[moved] = keeper[which[moved]]
-            ends_now[key] = (ids, now)
-        (was_from, now_from), (was_to, now_to) = ends_now[FROM], ends_now[TO]
-        collapsed = (now_from == now_to) & (was_from != was_to)
-        collapsed &= (length <= tolerance) | (K.line_measures(coords, offsets)[2] == 0)
-        keep = np.flatnonzero(~collapsed)
-        geometry, _ = sio.geometry_array(LineArray(coords, offsets).take(keep), "separated")
-        table = table.take(pa.array(keep))
-        for key, values in ((FROM, now_from), (TO, now_to)):
-            at = table.schema.get_field_index(key)
-            table = table.set_column(
-                at, table.schema.field(key), pa.array(values[keep]).cast(table.schema.field(key).type)
-            )
-        at = table.schema.get_field_index(GEOM)
-        return table.set_column(at, table.schema.field(GEOM), geometry.cast(table.schema.field(GEOM).type))
-
-    with _stage_network(destination) as staging:
-        node_count = _rewrite(built.nodes, staging / _NETWORK_FILES[0], change_nodes)
-        edge_count = _rewrite(built.edges, staging / _NETWORK_FILES[1], change_edges)
     nodes, edges = (destination / name for name in _NETWORK_FILES)
-    return Built(nodes, edges, node_count, edge_count, built.tiles, built.largest_tile)
+    lineage_paths = tuple(destination / name for name in _LINEAGE_FILES) if return_lineage else (None, None)
+    return Built(nodes, edges, node_count, edge_count, built.tiles, built.largest_tile, *lineage_paths)

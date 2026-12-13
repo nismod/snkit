@@ -258,16 +258,16 @@ def test_tiled_build_handles_parts_bad_rows_and_names_in_use(tmp_path):
         ],
     )
     lines.to_parquet(tmp_path / "lines.parquet")
-    with pytest.raises(ValueError, match="2 geometries"):
+    with pytest.raises(ValueError, match="1 geometries"):
         snkit.build_network(tmp_path / "lines.parquet", tmp_path / "out")
     assert not list(tmp_path.glob("snkit-*"))
     built = snkit.build_network(tmp_path / "lines.parquet", tmp_path / "out", invalid="drop", workdir=tmp_path)
     network = built.read()
-    assert (built.node_count, built.edge_count) == (7, 5)
-    assert sorted(network.edges["id_original"]) == ["x", "x", "y", "y", "y"]
-    assert canonical(network) == canonical(in_memory(lines.rename(columns={"id": "ref"}).iloc[:2]))
+    assert (built.node_count, built.edge_count) == (7, 6)
+    assert sorted(network.edges["id_original"]) == ["w", "x", "x", "y", "y", "y"]
+    assert canonical(network) == canonical(in_memory(lines.rename(columns={"id": "ref"}).iloc[[0, 1, 3]]))
 
-    lines.iloc[2:].to_parquet(tmp_path / "nothing.parquet")
+    lines.iloc[[2]].to_parquet(tmp_path / "nothing.parquet")
     with pytest.raises(ValueError, match="no lines"):
         snkit.build_network(tmp_path / "nothing.parquet", tmp_path / "out2", invalid="drop")
 
@@ -340,7 +340,7 @@ def test_merging_near_nodes_on_disk_matches_merging_in_memory(tmp_path, position
     merged = snkit.tiled.merge_nodes(built, tmp_path / "merged", tolerance, max_tile_nodes=150, position=position)
     expected = snkit.merge_nodes(built.read(), tolerance, position=position).to_geopandas()
     assert merged.node_count == len(expected.nodes) < built.node_count
-    assert merged.edge_count == len(expected.edges) < built.edge_count
+    assert merged.edge_count == len(expected.edges) == built.edge_count
 
     network = merged.read()
     assert snkit.validate(network) == []
@@ -356,6 +356,78 @@ def test_merging_near_nodes_on_disk_matches_merging_in_memory(tmp_path, position
     # components after merging: ids are no longer consecutive
     labelled = snkit.tiled.label_components(merged, tmp_path / "labelled").read()
     assert labelled.nodes["component"].tolist() == snkit.label_components(network).nodes["component"].tolist()
+
+
+@pytest.mark.parametrize("geometry", ["move", "extend"])
+def test_tiled_merge_keeps_zero_length_connections_reduces_attrs_and_reports_lineage(tmp_path, geometry):
+    nodes = geopandas.GeoDataFrame(
+        {
+            "id": [99, 42, 55, 1],
+            "operator": [None, "west", "east", "east"],
+            "weight": [1, 2, 4, 100],
+            "number": [np.nan, 2.0, 4.0, 10.0],
+            "class": ["road", "rail", "road", "rail"],
+            "sources": ["first", "second", "third", "last"],
+        },
+        geometry=shapely.points([0.0, 0.04, 0.08, 1.0], 0),
+        crs="EPSG:27700",
+    )
+    edges = geopandas.GeoDataFrame(
+        {"from_id": [99, 55], "to_id": [42, 1]},
+        geometry=[LineString([(0, 0), (0.04, 0)]), LineString([(0.08, 0), (1, 0)])],
+        crs=nodes.crs,
+    )
+    network = snkit.to_arrays(snkit.from_topology(nodes, edges))
+    source = tmp_path / "original"
+    source.mkdir()
+    network.to_parquet(source / "nodes.parquet", source / "edges.parquet", sort=False, row_group_size=1)
+    agg = {"weight": "sum", "number": "mean", "class": "set", "sources": "list"}
+    expected, lineage = snkit.merge_nodes(network, 0.05, geometry=geometry, agg=agg, return_lineage=True)
+    built = snkit.tiled.merge_nodes(
+        source, tmp_path / "merged", 0.05, max_tile_nodes=1, geometry=geometry, agg=agg,
+        memory_limit=1_000_000, scratch_limit=1_000_000, return_lineage=True, workdir=tmp_path,
+    )
+    merged = built.read()
+
+    assert snkit.validate(merged) == []
+    assert (built.node_count, built.edge_count) == (2, 2)
+    assert rounded(merged) == rounded(expected)
+    output = merged.nodes.to_arrow().drop_columns(["geometry"]).to_pylist()
+    in_memory = expected.nodes.to_arrow().drop_columns(["geometry"]).to_pylist()
+    assert output == in_memory
+    assert output[0]["weight"] == 7
+    assert output[0]["number"] == 3.0
+    assert output[0]["operator"] == "west"
+    assert set(output[0]["class"]) == {"road", "rail"}
+    assert set(output[0]["sources"]) == {"first", "second", "third"}
+    assert pa.parquet.read_table(built.node_lineage).to_pylist() == lineage.nodes.to_dict("records")
+    assert pa.parquet.read_table(built.edge_lineage).to_pylist() == lineage.edges.to_dict("records")
+    assert not list(tmp_path.glob("snkit-*"))
+
+
+def test_tiled_merge_budgets_and_reducer_failures_leave_outputs_untouched(tmp_path):
+    lines = geopandas.GeoDataFrame(
+        geometry=[LineString([(0, 0), (0.04, 0)]), LineString([(0.08, 0), (1, 0)])],
+        crs="EPSG:27700",
+    )
+    source = tmp_path / "source.parquet"
+    lines.to_parquet(source)
+    built = snkit.build_network(source, tmp_path / "built", split_at_crossings=False)
+    dest = tmp_path / "merged"
+    result = snkit.tiled.merge_nodes(built, dest, 0.05, return_lineage=True)
+    artifacts = (result.nodes, result.edges, result.node_lineage, result.edge_lineage)
+    snapshots = {path: path.read_bytes() for path in artifacts}
+
+    with pytest.raises(MemoryError, match="global state"):
+        snkit.tiled.merge_nodes(built, dest, 0.05, memory_limit=1, workdir=tmp_path)
+    with pytest.raises(MemoryError, match="scratch_limit"):
+        snkit.tiled.merge_nodes(built, dest, 0.05, scratch_limit=1, workdir=tmp_path)
+    with pytest.raises(ValueError, match="max_spread"):
+        snkit.tiled.merge_nodes(built, dest, 0.05, max_spread=0, return_lineage=True, workdir=tmp_path)
+
+    assert {path: path.read_bytes() for path in artifacts} == snapshots
+    assert not list(tmp_path.glob("snkit-*"))
+    assert not list(dest.glob(".snkit-*"))
 
 
 def test_merging_on_disk_with_nothing_to_merge_and_with_degrees(tmp_path):

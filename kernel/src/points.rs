@@ -7,12 +7,34 @@
 /// a point's partners are in its own cell or one of the eight around it.
 /// Memory: 20 bytes per point, plus the pairs found.
 pub fn point_pairs(xy: &[f64], tolerance: f64) -> (Vec<i64>, Vec<i64>) {
+    let mut pairs = Vec::new();
+    visit_point_pairs(xy, tolerance, |first, second| {
+        pairs.push((i64::from(first), i64::from(second)));
+    });
+    pairs.sort_unstable();
+    pairs.into_iter().unzip()
+}
+
+/// Return the first position in the connected group of each point.
+///
+/// Visit nearby pairs directly to keep working memory linear even if a dense
+/// cluster has a quadratic number of matches.
+pub fn point_components(xy: &[f64], tolerance: f64) -> Vec<i64> {
     let n = xy.len() / 2;
     assert!(n <= u32::MAX as usize, "more than 2^32 points");
-    let mut first = Vec::new();
-    let mut second = Vec::new();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    visit_point_pairs(xy, tolerance, |first, second| {
+        crate::components::link_pair(&mut parent, first, second);
+    });
+    crate::components::settle(&mut parent);
+    parent.into_iter().map(i64::from).collect()
+}
+
+fn visit_point_pairs(xy: &[f64], tolerance: f64, mut visit: impl FnMut(u32, u32)) {
+    let n = xy.len() / 2;
+    assert!(n <= u32::MAX as usize, "more than 2^32 points");
     if n < 2 {
-        return (first, second);
+        return;
     }
     let cell = if tolerance > 0.0 {
         tolerance
@@ -40,28 +62,29 @@ pub fn point_pairs(xy: &[f64], tolerance: f64) -> (Vec<i64>, Vec<i64>) {
         let (x, y) = (xy[2 * i as usize], xy[2 * i as usize + 1]);
         for dx in -1..=1 {
             // the three cells above one another are adjacent in sorted order
-            let from = sorted.partition_point(|&(c, _)| c < (cx + dx, cy - 1));
+            let Some(column) = cx.checked_add(dx) else { continue };
+            let from = sorted.partition_point(|&(c, _)| c < (column, cy.saturating_sub(1)));
             for &((ox, oy), j) in &sorted[from..] {
-                if ox != cx + dx || oy > cy + 1 {
+                if ox != column || oy > cy.saturating_add(1) {
                     break;
                 }
                 if j <= i {
                     continue;
                 }
                 let (ddx, ddy) = (xy[2 * j as usize] - x, xy[2 * j as usize + 1] - y);
-                if ddx * ddx + ddy * ddy <= limit {
-                    first.push(i as i64);
-                    second.push(j as i64);
+                let nearby = if tolerance == 0.0 {
+                    ddx == 0.0 && ddy == 0.0
+                } else if limit.is_normal() {
+                    ddx * ddx + ddy * ddy <= limit
+                } else {
+                    ddx.hypot(ddy) <= tolerance
+                };
+                if nearby {
+                    visit(i, j);
                 }
             }
         }
     }
-    let mut order: Vec<usize> = (0..first.len()).collect();
-    order.sort_unstable_by_key(|&k| (first[k], second[k]));
-    (
-        order.iter().map(|&k| first[k]).collect(),
-        order.iter().map(|&k| second[k]).collect(),
-    )
 }
 
 #[cfg(test)]
@@ -74,5 +97,19 @@ mod tests {
         assert_eq!(point_pairs(&xy, 0.0), (vec![0], vec![3]));
         assert_eq!(point_pairs(&xy, 0.06), (vec![0, 0, 1], vec![1, 3, 3]));
         assert_eq!(point_pairs(&xy, 0.08), (vec![0, 0, 0, 1, 3], vec![1, 3, 4, 3, 4]));
+    }
+
+    #[test]
+    fn visits_transitive_groups_without_retaining_pairs() {
+        let xy = [0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 10.0, 0.0];
+        assert_eq!(point_components(&xy, 1.0), vec![0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn extreme_coordinates_and_tolerances_do_not_change_exactness() {
+        let xy = [1e200, 0.0, 1e200, 0.0, 1e201, 0.0];
+        assert_eq!(point_pairs(&xy, 1e-200), (vec![0], vec![1]));
+        assert_eq!(point_pairs(&xy, 1e200), (vec![0], vec![1]));
+        assert_eq!(point_pairs(&[0.0, 0.0, 1e-200, 0.0], 0.0), (vec![], vec![]));
     }
 }

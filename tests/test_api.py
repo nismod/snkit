@@ -76,9 +76,11 @@ def test_from_edges_splits_multilinestrings_and_keeps_attributes():
 
 def test_from_edges_invalid_geometries():
     bad = [LineString([(0, 0), (1, 0)]), LineString([(1, 1), (1, 1)]), None, Point(0, 0)]
-    with pytest.raises(ValueError, match="3 geometries"):
+    with pytest.raises(ValueError, match="2 geometries"):
         snkit.from_edges(bad)
-    assert len(snkit.from_edges(bad, invalid="drop").edges) == 1
+    network = valid(snkit.from_edges(bad, invalid="drop"))
+    assert edge_wkt(network) == ["LINESTRING (0 0, 1 0)", "LINESTRING (1 1, 1 1)"]
+    assert topology(network) == [[0, 1], [2, 2]]
 
 
 def test_from_edges_drops_z():
@@ -92,21 +94,14 @@ def test_from_edges_empty():
 
 
 @pytest.mark.parametrize(
-    "ids, expected_ids, kept",
-    [
-        ([7, 3], [7, 3], False),  # non-negative integers are used as ids
-        (["x", "y"], [0, 1], True),  # anything else becomes an attribute
-        ([-1, 3], [0, 1], True),
-        ([1.5, 2.5], [0, 1], True),
-    ],
+    "ids",
+    [[7, 3], ["x", "y"], [-1, 3], [1.5, 2.5], [1, 1]],
 )
-def test_supplied_edge_ids(ids, expected_ids, kept):
+def test_supplied_edge_ids(ids):
     edges = geopandas.GeoDataFrame({"id": ids}, geometry=lines([(0, 0), (1, 0)], [(1, 0), (2, 0)]))
     network = valid(snkit.from_edges(edges))
-    assert network.edges["id"].tolist() == expected_ids
-    assert ("id_original" in network.edges.columns) == kept
-    if kept:
-        assert network.edges["id_original"].tolist() == ids
+    assert network.edges["id"].tolist() == [0, 1]
+    assert network.edges["id_original"].tolist() == ids
 
 
 def test_supplied_ids_from_named_column():
@@ -114,16 +109,21 @@ def test_supplied_ids_from_named_column():
         {"ref": [10, 20], "name": ["a", "b"]}, geometry=lines([(0, 0), (1, 0)], [(1, 0), (2, 0)])
     )
     by_ref = snkit.from_edges(edges, edge_id="ref")
-    assert by_ref.edges["id"].tolist() == [10, 20] and "ref" not in by_ref.edges.columns
+    assert by_ref.edges["id"].tolist() == [0, 1] and by_ref.edges["ref"].tolist() == [10, 20]
     by_name = snkit.from_edges(edges, edge_id="name")
     assert by_name.edges["id"].tolist() == [0, 1]
     assert by_name.edges["name"].tolist() == ["a", "b"]
 
 
-def test_duplicate_integer_ids_are_refused():
-    edges = geopandas.GeoDataFrame({"id": [1, 1]}, geometry=lines([(0, 0), (1, 0)], [(1, 0), (2, 0)]))
-    with pytest.raises(ValueError, match="not unique"):
-        snkit.from_edges(edges)
+def test_original_id_names_do_not_overwrite_attributes():
+    edges = geopandas.GeoDataFrame(
+        {"id": [1], "id_original": ["asset"], "from_id": ["external"]},
+        geometry=lines([(0, 0), (1, 0)]),
+    )
+    result = valid(snkit.from_edges(edges))
+    assert result.edges["id_original"].tolist() == ["asset"]
+    assert result.edges["id_original_2"].tolist() == [1]
+    assert result.edges["from_id_original"].tolist() == ["external"]
 
 
 def test_from_nodes_and_edges():
@@ -150,6 +150,12 @@ def test_from_nodes_and_edges_attaches_to_nearest_node():
     assert topology(network) == [[1, 2]]
 
 
+def test_from_nodes_and_edges_keeps_edge_collapsed_by_snapping():
+    network = valid(snkit.from_nodes_and_edges([Point(1, 0)], lines([(0.9, 0), (1.1, 0)]), tolerance=0.25))
+    assert edge_wkt(network) == ["LINESTRING (1 0, 1 0)"]
+    assert topology(network) == [[0, 0]]
+
+
 def test_from_topology_converts_ids():
     nodes = geopandas.GeoDataFrame({"id": ["node_0", "node_1"]}, geometry=[Point(0, 0), Point(1, 0)])
     edges = geopandas.GeoDataFrame(
@@ -163,12 +169,40 @@ def test_from_topology_converts_ids():
     assert network.edges["id_original"].tolist() == ["edge_0"]
 
 
-def test_from_topology_keeps_integer_ids():
+def test_from_topology_keeps_integer_ids_as_attributes():
     nodes = geopandas.GeoDataFrame({"id": [5, 9]}, geometry=[Point(0, 0), Point(1, 0)])
     edges = geopandas.GeoDataFrame({"from_id": [9], "to_id": [5]}, geometry=lines([(1, 0), (0, 0)]))
     network = valid(snkit.from_topology(nodes, edges))
-    assert topology(network) == [[9, 5]]
-    assert "from_id_original" not in network.edges.columns
+    assert topology(network) == [[1, 0]]
+    assert network.nodes["id_original"].tolist() == [5, 9]
+    assert network.edges["from_id_original"].tolist() == [9]
+    assert network.edges["to_id_original"].tolist() == [5]
+
+
+def test_from_topology_inferring_geometry_uses_explicit_distinct_endpoints():
+    nodes = geopandas.GeoDataFrame({"id": ["a", "b", "c"]}, geometry=[Point(0, 0), Point(0, 0), Point(1, 0)])
+    edges = geopandas.GeoDataFrame(
+        {"from_id": ["a", "b"], "to_id": ["b", "c"]}, geometry=[None, LineString([(0, 0), (1, 0)])]
+    )
+    with pytest.raises(ValueError, match="1 geometries"):
+        snkit.from_topology(nodes, edges)
+    network = valid(snkit.from_topology(nodes, edges, infer_missing_geometry=True))
+    assert topology(network) == [[0, 1], [1, 2]]
+    assert edge_wkt(network) == ["LINESTRING (0 0, 0 0)", "LINESTRING (0 0, 1 0)"]
+    assert network.edges.geometry_inferred.tolist() == [True, False]
+
+
+def test_from_topology_infers_from_geometryless_table_and_preserves_existing_marker():
+    nodes = geopandas.GeoDataFrame({"id": [1, 2]}, geometry=[Point(0, 0), Point(1, 0)])
+    edges = pd.DataFrame({"from_id": [1], "to_id": [2], "geometry_inferred": ["source attribute"]})
+    with pytest.raises(ValueError, match="choose another inferred_geometry_column"):
+        snkit.from_topology(nodes, edges, infer_missing_geometry=True)
+    network = valid(
+        snkit.from_topology(nodes, edges, infer_missing_geometry=True, inferred_geometry_column="straight")
+    )
+    assert edge_wkt(network) == ["LINESTRING (0 0, 1 0)"]
+    assert network.edges.straight.tolist() == [True]
+    assert network.edges.geometry_inferred.tolist() == ["source attribute"]
 
 
 def test_from_topology_moves_ends_within_tolerance_only():
@@ -307,10 +341,11 @@ def test_merge_nodes_position_and_geometry_options():
     ]
 
 
-def test_merge_nodes_drops_short_edges_between_merged_nodes_but_keeps_loops():
+def test_merge_nodes_keeps_zero_length_edges_and_loops():
     network = net([(0, 0), (1, 0)], [(1, 0), (1.05, 0)], [(1.05, 0), (2, 0)])
     merged = valid(snkit.merge_nodes(network, tolerance=0.1))
-    assert len(merged.edges) == 2
+    assert len(merged.edges) == 3
+    assert merged.edges.geometry.iloc[1].length == 0
     loop = net([(0, 0), (5, 5), (0.05, 0)])
     merged = valid(snkit.merge_nodes(loop, tolerance=0.1, position="first"))
     assert edge_wkt(merged) == ["LINESTRING (0 0, 5 5, 0 0)"]
@@ -335,7 +370,7 @@ def test_merge_nodes_attributes():
     )
     merged = valid(snkit.merge_nodes(network, tolerance=0.1, agg={"load": "sum"}))
     assert merged.nodes["kind"].tolist() == ["a", "b"]
-    assert merged.nodes["owner"].isna().tolist() == [True, False]
+    assert merged.nodes["owner"].tolist() == ["x", "z"]
     assert merged.nodes["load"].tolist() == [3.0, 4.0]
 
 
@@ -758,7 +793,7 @@ def test_stitch_does_not_merge_within_one_network():
     assert len(snkit.stitch([west, east], tolerance=0.01).nodes) == 6
 
 
-def test_stitch_on_ids_or_a_column():
+def test_stitch_on_source_ids_or_a_column():
     def part(ids, names, coords):
         nodes = geopandas.GeoDataFrame({"id": ids, "name": names}, geometry=[Point(c) for c in coords])
         edges = geopandas.GeoDataFrame({"from_id": ids[:1], "to_id": ids[1:]}, geometry=lines(coords))
@@ -766,7 +801,7 @@ def test_stitch_on_ids_or_a_column():
 
     west = part([0, 7], ["a", "border"], [(0, 0), (1, 0)])
     east = part([7, 9], ["border", "c"], [(1.2, 0), (2, 0)])
-    for on in ("id", "name"):
+    for on in ("id_original", "name"):
         whole = valid(snkit.stitch([west, east], on=on, column=None))
         assert len(whole.nodes) == 3
         assert edge_wkt(whole) == ["LINESTRING (0 0, 1 0)", "LINESTRING (1 0, 2 0)"]
@@ -780,7 +815,9 @@ def test_stitch_on_key_groups_all_cross_source_matches_and_relabels_components()
     east.nodes["key"] = ["border", None]
     west.nodes["_snkit_side"] = ["first", "kept", "other", "town"]
 
-    merged = valid(snkit.stitch({"west": west, "east": east}, on="key"))
+    with pytest.raises(ValueError, match="border.*repeats within one input"):
+        snkit.stitch({"west": west, "east": east}, on="key")
+    merged = valid(snkit.stitch({"west": west, "east": east}, on="key", allow_many_to_one=True))
 
     assert merged.nodes["id"].tolist() == [0, 1, 3, 5]
     assert topology(merged) == [[0, 1], [0, 3], [0, 5]]
@@ -788,6 +825,18 @@ def test_stitch_on_key_groups_all_cross_source_matches_and_relabels_components()
     assert merged.nodes["_snkit_side"].iloc[0] == "first"
     assert merged.nodes["component"].tolist() == [0, 0, 0, 0]
     assert merged.edges["component"].tolist() == [0, 0, 0]
+
+
+def test_stitch_on_key_keeps_unmatched_duplicates_separate():
+    west = net([(0, 0), (0, 1)], [(2, 0), (2, 1)])
+    east = net([(4, 0), (4, 1)])
+    west.nodes["key"] = ["town", "border", "town", None]
+    east.nodes["key"] = ["border", None]
+
+    merged = valid(snkit.stitch([west, east], on="key"))
+
+    assert topology(merged) == [[0, 1], [2, 3], [1, 5]]
+    assert merged.nodes["key"].tolist()[:3] == ["town", "border", "town"]
 
 
 @pytest.mark.parametrize("on", [None, "id"])

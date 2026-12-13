@@ -1,14 +1,18 @@
 //! Python bindings: numpy arrays in, numpy arrays out, with the interpreter
 //! lock released while working. Coordinates are arrays of shape (n, 2).
 
-use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
-use arrow::record_batch::RecordBatchReader;
+use std::collections::BTreeMap;
+use std::ffi::CString;
+
+use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
+use arrow::record_batch::{RecordBatchIterator, RecordBatchReader};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyCapsule;
+use pyo3::types::{PyCapsule, PyTuple};
 
 use crate::geoarrow::Want;
+use crate::network::{Geometry, MergeOptions, Network, Position, Table};
 use crate::tiles::Tiling;
 
 type Int<'py> = PyReadonlyArray1<'py, i64>;
@@ -66,6 +70,16 @@ fn components_link<'py>(mut parent: numpy::PyReadwriteArray1<'py, u32>, a: Int<'
 fn components_settle(mut parent: numpy::PyReadwriteArray1<'_, u32>) -> PyResult<()> {
     crate::components::settle(parent.as_slice_mut()?);
     Ok(())
+}
+
+/// Connected components of a proximity search without materializing all matches.
+#[pyfunction]
+fn point_components<'py>(py: Python<'py>, xy: Points<'py>, tolerance: f64) -> PyResult<IntOut<'py>> {
+    let xy = xy.as_slice()?;
+    if xy.len() % 2 != 0 || !tolerance.is_finite() || tolerance < 0.0 || xy.iter().any(|x| !x.is_finite()) {
+        return Err(PyValueError::new_err("coordinates and tolerance must be finite, and tolerance nonnegative"));
+    }
+    Ok(py.allow_threads(|| crate::points::point_components(xy, tolerance)).into_pyarray(py))
 }
 
 /// Turn component labels into consecutive group numbers, and mark the first of each group.
@@ -341,13 +355,82 @@ fn nearest_points<'py>(
 }
 
 /// Take over the Arrow stream that a Python object offers.
-fn stream(source: &Bound<'_, PyAny>) -> PyResult<ArrowArrayStreamReader> {
+fn stream(source: &Bound<'_, PyAny>) -> PyResult<RecordBatchStreamReader> {
     let capsule = source
         .call_method0("__arrow_c_stream__")
         .map_err(|_| PyTypeError::new_err("expected Arrow data: an object with an __arrow_c_stream__ method"))?;
     let capsule = capsule.downcast::<PyCapsule>()?;
-    let reader = unsafe { ArrowArrayStreamReader::from_raw(capsule.pointer() as *mut FFI_ArrowArrayStream) };
+    if !capsule.name()?.is_some_and(|name| name.to_bytes() == b"arrow_array_stream") {
+        return Err(PyTypeError::new_err("expected an arrow_array_stream capsule"));
+    }
+    let reader = unsafe { RecordBatchStreamReader::from_raw(capsule.pointer() as *mut FFI_ArrowArrayStream) };
     reader.map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+fn arrow_capsule(py: Python<'_>, table: Table) -> PyResult<Bound<'_, PyCapsule>> {
+    let (schema, batches) = table.into_batches();
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+    PyCapsule::new(py, stream, Some(CString::new("arrow_array_stream").unwrap()))
+}
+
+/// Merge nodes using Arrow tables and return Arrow streams for the result and any lineage.
+#[pyfunction]
+#[pyo3(signature = (nodes, edges, tolerance, position="centroid", geometry="move", pairs=None, rules=None, max_spread=None, return_lineage=false))]
+#[allow(clippy::too_many_arguments)]
+fn merge_network<'py>(
+    py: Python<'py>,
+    nodes: &Bound<'py, PyAny>,
+    edges: &Bound<'py, PyAny>,
+    tolerance: f64,
+    position: &str,
+    geometry: &str,
+    pairs: Option<&Bound<'py, PyAny>>,
+    rules: Option<BTreeMap<String, String>>,
+    max_spread: Option<f64>,
+    return_lineage: bool,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let position = match position {
+        "centroid" => Position::Centroid,
+        "first" => Position::First,
+        _ => return Err(PyValueError::new_err("position must be 'centroid' or 'first'")),
+    };
+    let geometry = match geometry {
+        "move" => Geometry::Move,
+        "extend" => Geometry::Extend,
+        _ => return Err(PyValueError::new_err("geometry must be 'move' or 'extend'")),
+    };
+    let options = MergeOptions { tolerance, position, geometry, rules: rules.unwrap_or_default(), max_spread, return_lineage };
+    let (nodes, edges, pairs) = (stream(nodes)?, stream(edges)?, pairs.map(stream).transpose()?);
+    let output = py.allow_threads(move || {
+        let network = Network::new(Table::from_reader(nodes)?, Table::from_reader(edges)?);
+        let pairs = pairs.map(Table::from_reader).transpose()?;
+        crate::network::merge_nodes(&network, pairs.as_ref(), &options)
+    }).map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let (nodes, edges) = output.network.into_tables();
+    let mut capsules = vec![arrow_capsule(py, nodes)?, arrow_capsule(py, edges)?];
+    if let Some(lineage) = output.lineage {
+        capsules.push(arrow_capsule(py, lineage.nodes)?);
+        capsules.push(arrow_capsule(py, lineage.edges)?);
+    }
+    PyTuple::new(py, capsules)
+}
+
+/// Reduce the attribute columns of an Arrow batch using the network merge rules.
+#[pyfunction]
+fn reduce_attributes<'py>(
+    py: Python<'py>,
+    source: &Bound<'py, PyAny>,
+    groups: Int<'py>,
+    count: usize,
+    rules: BTreeMap<String, String>,
+) -> PyResult<Bound<'py, PyCapsule>> {
+    let (groups, reader) = (groups.as_slice()?, stream(source)?);
+    let reduced = py.allow_threads(move || {
+        let batch = Table::from_reader(reader)?.concat()?;
+        crate::reduce::aggregate(&batch, groups, count, &rules)
+    }).map_err(|err| PyValueError::new_err(err.to_string()))?;
+    arrow_capsule(py, Table::from_batch(reduced))
 }
 
 fn wanted(kind: &str) -> PyResult<Want> {
@@ -452,6 +535,7 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(group_index, module)?)?;
     module.add_function(wrap_pyfunction!(components_link, module)?)?;
     module.add_function(wrap_pyfunction!(components_settle, module)?)?;
+    module.add_function(wrap_pyfunction!(point_components, module)?)?;
     module.add_function(wrap_pyfunction!(split, module)?)?;
     module.add_function(wrap_pyfunction!(segment_crossings, module)?)?;
     module.add_function(wrap_pyfunction!(point_pairs, module)?)?;
@@ -466,6 +550,8 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(nearest_lines, module)?)?;
     module.add_function(wrap_pyfunction!(nearest_points, module)?)?;
     module.add_function(wrap_pyfunction!(read_geometry, module)?)?;
+    module.add_function(wrap_pyfunction!(merge_network, module)?)?;
+    module.add_function(wrap_pyfunction!(reduce_attributes, module)?)?;
     module.add_function(wrap_pyfunction!(geometry_bounds, module)?)?;
     module.add_function(wrap_pyfunction!(tile_owners, module)?)?;
     module.add_function(wrap_pyfunction!(tile_reaches, module)?)?;

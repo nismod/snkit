@@ -1,7 +1,7 @@
 {
   "expected": {
     "matches": [
-      {"edge_a": 0, "edge_b": 1, "measure_a": 1.414213562373, "measure_b": 1.414213562373, "x": 1.0, "y": 1.0}
+      {"edge_a": 0, "edge_b": 1, "fraction_a": 0.0, "fraction_b": 0.0, "measure_a": 1.414213562373, "measure_b": 1.414213562373, "vertex_a": 1, "vertex_b": 1, "x": 1.0, "y": 1.0}
     ]
   },
   "input": {

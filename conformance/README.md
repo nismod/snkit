@@ -11,8 +11,8 @@ There are two tiers:
 - `operations/<operation>/<case>.json` - the public operations, on networks given as tables
   of nodes and edges;
 - `kernel/<function>/<case>.json` - the functions of the array kernel
-  (`src/snkit/_kernel.py`), on plain arrays. These are for bindings to the kernel from other
-  languages.
+  (`src/snkit/_kernel.py`), on plain arrays. Rust and the Python extension
+  run these cases. The data is also available to future language adapters.
 
 | File | Does |
 | --- | --- |

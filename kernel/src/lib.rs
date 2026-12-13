@@ -9,9 +9,8 @@
 //!   and `m + 1` offsets, so that edge `e` has vertices
 //!   `offsets[e]..offsets[e + 1]` (the GeoArrow layout)
 //!
-//! The Python package `snkit` is a front end to this crate: it turns tables
-//! into these arrays, calls the kernel, and moves attributes by the positions
-//! the kernel returns.
+//! The network API builds full operations on these primitives and exchanges
+//! geometry, topology, and attributes as Arrow tables.
 
 pub mod components;
 pub mod crossings;
@@ -19,8 +18,10 @@ pub mod dispatch;
 pub mod geoarrow;
 pub mod measures;
 pub mod nearest;
+pub mod network;
 pub mod overlaps;
 pub mod points;
+pub mod reduce;
 pub mod rtree;
 pub mod simplify;
 pub mod split;

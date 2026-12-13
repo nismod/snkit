@@ -7,16 +7,16 @@
 //! file reader, a query engine, another language.
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, Float64Array, GenericListArray, LargeBinaryArray,
-    OffsetSizeTrait, RecordBatch,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, FixedSizeListArray, Float64Array, GenericListArray,
+    LargeBinaryArray, OffsetSizeTrait, RecordBatch, StructArray,
 };
-use arrow::datatypes::{DataType, Float64Type, Schema};
+use arrow::datatypes::{DataType, Field, Float64Type, Schema};
 use arrow::error::ArrowError;
 
 /// What to read the geometry as.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Want {
-    /// Lines of two or more vertices and some length; multi-part lines give one line per part.
+    /// Lines of two or more vertices; multi-part lines give one line per part.
     Lines,
     /// Single points.
     Points,
@@ -33,7 +33,7 @@ pub struct Parts {
     pub offsets: Vec<i64>,
     /// The row each part came from.
     pub row: Vec<i64>,
-    /// Rows with nothing usable: null, empty, of another kind, or a line of no length.
+    /// Rows with no usable geometry.
     pub invalid: Vec<i64>,
     /// Number of rows read.
     pub rows: i64,
@@ -58,7 +58,7 @@ impl Parts {
             && match want {
                 Want::Points => n == 1,
                 Want::Any => n >= 1,
-                Want::Lines => n >= 2 && part.chunks_exact(2).any(|p| p != &part[..2]),
+                Want::Lines => n >= 2,
             };
         if ok {
             self.offsets.push((start + n) as i64);
@@ -99,12 +99,31 @@ pub fn read_parts(
     want: Want,
 ) -> Result<Parts, String> {
     let index = geometry_column(schema, column)?;
+    let supported = supports_geometry(schema.field(index), want);
     let mut parts = Parts::new();
     for batch in batches {
         let batch = batch.map_err(|e| e.to_string())?;
-        decode(batch.column(index), want, &mut parts)?;
+        if supported {
+            decode(batch.column(index), want, &mut parts)?;
+        } else {
+            let end = parts.rows + batch.num_rows() as i64;
+            parts.invalid.extend(parts.rows..end);
+            parts.rows = end;
+        }
     }
     Ok(parts)
+}
+
+// Native extension metadata disambiguates geometries with the same physical
+// layout, such as MultiPoint and LineString.
+fn supports_geometry(field: &Field, want: Want) -> bool {
+    match field.metadata().get("ARROW:extension:name").map(String::as_str) {
+        Some("geoarrow.point") => want != Want::Lines,
+        Some("geoarrow.linestring" | "geoarrow.multilinestring") => want != Want::Points,
+        Some("geoarrow.multipoint") => want == Want::Any,
+        Some("geoarrow.wkb" | "ogc.wkb") | None => true,
+        Some(name) => !name.starts_with("geoarrow."),
+    }
 }
 
 /// The bounding box of each row, as `[min_x, min_y, max_x, max_y]`, NaN for a row with no geometry.
@@ -137,6 +156,7 @@ fn decode(array: &ArrayRef, want: Want, parts: &mut Parts) -> Result<(), String>
         }
     };
     match array.data_type() {
+        DataType::Null => parts.invalid.extend(base..parts.rows),
         DataType::Binary => {
             let a: &BinaryArray = array.as_binary();
             (0..a.len()).for_each(|i| wkb(a.is_valid(i).then(|| a.value(i)), base + i as i64, parts));
@@ -171,8 +191,8 @@ fn decode(array: &ArrayRef, want: Want, parts: &mut Parts) -> Result<(), String>
 
 /// A native coordinate array: a struct of `x`, `y` arrays, or a fixed-size list of numbers.
 enum Coords<'a> {
-    Separated(&'a Float64Array, &'a Float64Array),
-    Interleaved(&'a Float64Array, usize),
+    Separated(&'a StructArray, &'a Float64Array, &'a Float64Array),
+    Interleaved(&'a FixedSizeListArray, &'a Float64Array, usize),
 }
 
 impl<'a> Coords<'a> {
@@ -184,11 +204,11 @@ impl<'a> Coords<'a> {
         match array.data_type() {
             DataType::Struct(fields) if fields.len() >= 2 => {
                 let s = array.as_struct();
-                Ok(Coords::Separated(numbers(s.column(0))?, numbers(s.column(1))?))
+                Ok(Coords::Separated(s, numbers(s.column(0))?, numbers(s.column(1))?))
             }
             DataType::FixedSizeList(_, size) if *size >= 2 => {
                 let list = array.as_fixed_size_list();
-                Ok(Coords::Interleaved(numbers(list.values())?, *size as usize))
+                Ok(Coords::Interleaved(list, numbers(list.values())?, *size as usize))
             }
             other => Err(format!("cannot read coordinates from a column of type {other}")),
         }
@@ -196,8 +216,15 @@ impl<'a> Coords<'a> {
 
     fn get(&self, i: usize) -> [f64; 2] {
         match self {
-            Coords::Separated(x, y) => [x.value(i), y.value(i)],
-            Coords::Interleaved(values, size) => [values.value(i * size), values.value(i * size + 1)],
+            Coords::Separated(points, x, y) if points.is_valid(i) && x.is_valid(i) && y.is_valid(i) => {
+                [x.value(i), y.value(i)]
+            }
+            Coords::Interleaved(points, values, size)
+                if points.is_valid(i) && values.is_valid(i * size) && values.is_valid(i * size + 1) =>
+            {
+                [values.value(i * size), values.value(i * size + 1)]
+            }
+            _ => [f64::NAN; 2],
         }
     }
 }
@@ -366,9 +393,9 @@ mod tests {
         let array: ArrayRef = Arc::new(builder.finish());
 
         let lines = read(array.clone(), Want::Lines);
-        assert_eq!(lines.offsets, vec![0, 2, 5, 7, 10]);
-        assert_eq!(lines.row, vec![0, 2, 3, 3]);
-        assert_eq!(lines.invalid, vec![1, 4, 5]);
+        assert_eq!(lines.offsets, vec![0, 2, 5, 7, 10, 12]);
+        assert_eq!(lines.row, vec![0, 2, 3, 3, 5]);
+        assert_eq!(lines.invalid, vec![1, 4]);
         assert_eq!(&lines.coords[4..10], &[0.0, 1.0, 1.0, 1.0, 2.0, 2.0]);
 
         let points = read(array.clone(), Want::Points);
@@ -410,5 +437,21 @@ mod tests {
         let points = read(Arc::new(interleaved), Want::Points);
         assert_eq!(points.row, vec![0, 1, 2, 3, 4]);
         assert_eq!(points.coords, lines.coords);
+    }
+
+    #[test]
+    fn native_multipoints_are_not_lines() {
+        let flat = Arc::new(Float64Array::from(vec![0.0, 0.0, 1.0, 1.0]));
+        let pair = Arc::new(Field::new("xy", DataType::Float64, false));
+        let points = FixedSizeListArray::new(pair, 2, flat, None);
+        let item = Arc::new(Field::new("points", points.data_type().clone(), false));
+        let array = ListArray::new(item, OffsetBuffer::new(vec![0i32, 2].into()), Arc::new(points), None);
+        let field = Field::new("geometry", array.data_type().clone(), false)
+            .with_metadata([("ARROW:extension:name".to_string(), "geoarrow.multipoint".to_string())]);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+        let lines = read_parts([Ok(batch)].into_iter(), &schema, None, Want::Lines).unwrap();
+        assert!(lines.row.is_empty());
+        assert_eq!(lines.invalid, [0]);
     }
 }

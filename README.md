@@ -140,9 +140,11 @@ Oxford](http://www.eci.ox.ac.uk/) within the EPSRC sponsored MISTRAL programme, 
 
 ## Network operations API
 
-`snkit` also has a newer set of functions, available directly as `snkit.<function>`, which
-keep a network's topology exact at every step: ids are integers, every edge names its end
-nodes, and edge geometries end precisely on them.
+The top-level `snkit` operations keep topology exact. Every edge names its
+endpoint nodes and its geometry ends precisely on them. `validate()` checks
+that representation. Whether the network is clean depends on the connections
+your data should have. For example, a bridge and the road underneath it can
+cross in a valid network with no junction between them.
 
 ```python
 import geopandas
@@ -150,15 +152,21 @@ import snkit
 from shapely import LineString, Point
 
 roads = geopandas.GeoDataFrame(
-    {"name": ["High St", "Mill Lane"]},
+    {"name": ["High St", "Mill Lane"], "level": [0, 0]},
     geometry=[LineString([(0, 0), (10, 0)]), LineString([(5, -5), (5, 5)])],
     crs="EPSG:27700",
 )
 depots = geopandas.GeoDataFrame({"depot": ["north"]}, geometry=[Point(8, 2)], crs="EPSG:27700")
 
 network = snkit.from_nodes_and_edges(depots, roads)   # nodes at line ends, ids, from/to
-network = snkit.split_edges_at_crossings(network)     # a junction where the roads cross
+assert snkit.validate(network) == []
+crossings = snkit.find_crossings(network)
+levels = network.edges.set_index("id")["level"]
+same_level = crossings["edge_a"].map(levels) == crossings["edge_b"].map(levels)
+network = snkit.apply_crossings(network, crossings[same_level])
+assert snkit.validate(network) == []
 network = snkit.link_nodes_to_edges(network)          # connect the depot to the nearest road
+print(network.edges[["id", "from_id", "to_id", "name", "geometry"]])
 ```
 
 ```
@@ -175,22 +183,24 @@ network = snkit.link_nodes_to_edges(network)          # connect the depot to the
 | --- | --- |
 | build a network | `from_edges`, `from_nodes_and_edges`, `from_topology`, `validate` |
 | look before changing anything | `match_nodes`, `match_nodes_to_edges`, `find_crossings`, `match_edges` |
+| apply selected edits | `merge_node_pairs`, `apply_crossings`, `split_edges` |
 | join things up | `merge_nodes`, `link_nodes`, `link_nodes_to_edges`, `split_edges_at_nodes`, `split_edges_at_crossings` |
-| tidy | `merge_edges`, `simplify_edges`, `drop_duplicate_edges`, `label_components` |
+| tidy | `merge_edges`, `simplify_edges`, `drop_duplicate_edges`, `drop_zero_length_edges`, `label_components` |
 | work with several networks | `combine`, `stitch`, `union`, `intersection`, `difference` |
 | work at scale | `to_arrays`, `ArrayNetwork`, `snkit.io.read`, `read_network`, `build_network` |
 
-Use `snkit.stitch()` to join networks made with the constructors above. For existing
-GeoPandas point and line tables, `snkit.network.merge_networks()` joins nodes at
-exactly shared locations and preserves parallel edges. Both functions refresh
-existing component labels after joining.
+Existing GeoPandas pipelines can keep using `Network` and `snkit.network`
+helpers on loose point and line tables. Use `snkit.stitch()` to join networks
+made with the strict constructors. For loose tables,
+`snkit.network.merge_networks()` joins nodes at exactly shared locations
+and preserves parallel edges. Both functions refresh existing component
+labels after joining.
 
 These functions, and the older ones in `snkit.network`, run on a kernel written in Rust
 that works on plain arrays and is compiled into the package ([`kernel/`](kernel/README.md)).
 
-For a large network, hold geometry in arrays instead of GeoDataFrames by starting from
-Arrow data, and read and write files without a geometry object per feature
-(`pip install snkit[arrow]`):
+For a large network, start from Arrow data to hold geometry in arrays and
+read and write files without a geometry object per feature:
 
 ```python
 import snkit.io
@@ -211,6 +221,7 @@ The source can be GeoParquet, any format GDAL reads, or the result of a query in
 such as SedonaDB or DuckDB. Use a separate output directory when labeling components
 or merging nearby nodes in an existing on-disk network.
 
-Each function's documentation has a small example. The
-[design document](docs/source/design.md) explains the ideas, with a worked example of every
-operation.
+Each function's documentation has a small example. The [architecture
+decisions](docs/source/architecture.md) describe the 2.0 contract and
+migration. The [design document](docs/source/design.md) explains the
+algorithms and gives more worked examples.

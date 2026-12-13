@@ -1,10 +1,10 @@
 # Design: a spatial network operations API
 
-**Status: implemented**, as a Python package with its kernel in Rust. The existing
-`snkit.network` functions are rebuilt on the same kernel. This document sets out the concepts, the
-Python API with small examples, and the plan for testing, performance and implementation in
-other languages. It builds on what `snkit` already did and on the open issues it references
-(`#NN`). Section 11 lists what is not yet done.
+This document describes the spatial algorithms, Python operations, and
+measurements behind the 2.0 API. The [architecture decisions](architecture.md)
+record the operation contract and rollout, starting with an Arrow-backed
+Rust implementation of `merge_nodes()`. References such as `#NN` are issues
+from the original API design.
 
 ## 1. The idea in brief
 
@@ -49,8 +49,9 @@ A `Network` is two tables, as now:
 
 ### States of a dataset
 
-Data arrives in one of three states. Creation functions move it to the third; every other
-operation requires the third and preserves it.
+Data arrives in one of three states. The top-level constructors create strict
+topology, and topological edits preserve it. Legacy helpers can still work on
+the loose tables in the first two states.
 
 | State | What you have | Example source |
 | --- | --- | --- |
@@ -64,15 +65,16 @@ operation requires the third and preserves it.
 them on output.
 
 1. Node ids are unique unsigned integers; so are edge ids.
-2. Each node geometry is a non-empty Point. Each edge geometry is a non-empty LineString
-   with at least two vertices (never a MultiLineString).
+2. Each node geometry is a non-empty Point. Each edge geometry is a non-empty
+   LineString with at least two vertices. Both use finite XY coordinates.
 3. Every `from_id` and `to_id` refers to an existing node.
-4. The first vertex of each edge **is exactly** the position of its `from` node and the last
-   vertex **is exactly** the position of its `to` node (bit-for-bit, not "within 1e-9").
+4. The first vertex of each edge **is exactly** the position of its `from`
+   node and the last vertex **is exactly** the position of its `to` node.
 5. Nodes and edges share one CRS.
 
-Deliberately allowed: self-loops, parallel edges between the same pair of nodes, isolated
-nodes, and edges that cross without a node (a bridge over a road is not a junction).
+Self-loops, parallel edges, isolated nodes, distinct co-located nodes, and
+zero-length edges can all represent meaningful connections. A bridge and
+the road under it can cross without sharing a node.
 
 Invariant 4 is the important one. Once it holds, connectivity is read from ids, never
 re-derived from coordinates.
@@ -92,18 +94,20 @@ break.
 
 ### Conventions
 
-- **Functions are pure.** They return a new `Network` and never modify their input. (Today
-  `round_geometries`, `merge_edges` and `add_component_ids` modify the input in place.)
+- **Topological edits preserve their input.** They return a network value.
+  Legacy helpers such as `round_geometries` and `add_component_ids` can
+  still modify their input in place.
 - **Edges are oriented.** Vertex order runs from `from` to `to`. Whether that orientation
   *means* anything (one-way flow) is the user's business; operations that would lose it take
   a `directed` flag.
 - **Nodes are anchors.** When a node and an edge must be made to agree, the edge's line is
   adjusted to pass through the node, not the reverse, unless asked otherwise. Nodes carry
   identity that other datasets may share; vertices do not.
-- **Results are deterministic.** Output order and generated ids depend only on the input
-  order and parameters, so results can be compared across runs and across implementations.
-- **Lineage is always available.** Every operation can return, alongside the network, which
-  input features each output feature came from (section 5).
+- **Execution modes use the same operation rules.** Output order and newly
+  generated IDs can differ between independent runs. Reducers specify
+  which differences are allowed (section 5).
+- **Topology edits offer lineage.** This is a requirement for promoting
+  each operation to the stable API (section 5).
 
 ## 3. The kernel
 
@@ -130,14 +134,16 @@ computed once, here, and reused by the edit.
 | `add_nodes` / `add_edges` | Insert features | New edges name their end nodes by id. |
 | `remove_nodes` / `remove_edges` | Delete features | Removing a node removes its edges, or refuses. |
 | `split_edges(locations)` | Cut edges at locations, creating a node at each cut, or using a named existing node | All cuts on one edge are made in a single pass. |
-| `merge_nodes(groups)` | Replace each group of nodes with one node | Incident edges are re-pointed; zero-length results are dropped. |
+| `merge_nodes(groups)` | Replace each group of nodes with one node | Incident edges are re-pointed. Zero-length edges remain until an explicit cleanup. |
 | `merge_edges(paths)` | Replace each chain of edges with one edge | Reverses member lines as needed so vertices run in order. |
 
 Two smaller edits complete the set: `move_nodes` (carrying incident edge ends with them) and
 `set_edge_geometries` (new shape, same end points), which simplification uses.
 
-Of the edits, `split_edges` is public, taking a table of locations. The others are internal
-for now and reached through the operations below.
+The public `split_edges` edit takes a table of locations. The same pattern
+extends to applying selected crossings and node pairs. Matchers return
+self-contained tables that callers can filter or supply directly to an
+apply operation. Named workflows can combine matching and editing.
 
 ### How the user-facing operations decompose
 
@@ -183,12 +189,10 @@ LINESTRING (1 0, 1 1)         node_2 (2 0)       edge_2  node_1 → node_3
 End points are shared only if exactly equal. To join ends that nearly meet, pass
 `tolerance` (equivalent to `merge_nodes` afterwards).
 
-**Ids.** Ids are unsigned integers, generated from 0 unless supplied. A column can be
-supplied as ids (`edge_id=`, `node_id=`; by default a column named `id` is tried). It is
-used directly only if it holds unique non-negative integers. Any other column - strings,
-floats, negative numbers - is kept as an ordinary attribute, and integer ids are generated
-for the topology. If its name is one the network needs (`id`, `from_id`, `to_id`) it is kept
-as `id_original` and so on.
+**IDs.** `snkit` assigns unsigned integers to topology. Source identifiers
+stay in attributes, including integer-valued asset IDs. A source attribute
+with a reserved topology name receives an available name such as
+`id_original`.
 
 **From unlinked nodes and lines.** Each line end is attached to an existing node within
 `tolerance`; ends with no such node get a new one.
@@ -224,9 +228,12 @@ node_1  (1 0)                                              1   node_1
 
 Each edge end must be within `tolerance` of its node, and is moved exactly onto it.
 
-MultiLineStrings are split into one edge per part on the way in; missing, empty and
-zero-length geometries are rejected or dropped according to an `invalid=` option. Z
-coordinates are dropped.
+In an unlinked input, MultiLineStrings are split into one edge per part.
+Missing, empty, and unsupported geometries follow the constructor's input
+policy. Finite zero-length edges remain valid. With explicit topology, the
+caller can opt in to infer a missing shape as a straight line between its
+specified endpoints. The constructor records which shapes it inferred. Z
+and M ordinates are dropped.
 
 ### 4.2 Merging nodes that are close together
 
@@ -247,8 +254,8 @@ Options:
   or the position of the first member in the nodes table.
 - `geometry="move" | "extend"`: move each incident edge's end vertex to the merged
   position, or keep the original line intact and add a short final segment to reach it.
-- An edge whose two ends merge into the same node is dropped if it was no longer than the
-  tolerance; a longer one is kept as a self-loop.
+- An edge whose two ends merge into the same node becomes a self-loop.
+  Removing edges on the basis of length is an explicit edit.
 - `max_spread`: refuse to merge if any node would move further than this.
 
 The merged node keeps the id of its first member.
@@ -430,7 +437,7 @@ related tools such as `neatnet`.
 
 ## 5. Attributes, ids and lineage
 
-**Lineage.** Any operation called with `return_lineage=True` also returns two tables:
+**Lineage.** A topology edit with `return_lineage=True` returns two tables:
 
 - nodes: `id`, `parent_id`
 - edges: `id`, `parent_id`
@@ -445,15 +452,18 @@ what the kernel actually computes - attribute handling is built on top of it, an
 `extensive=[...]` (a cost, a count - quantities that belong to the whole edge) are shared
 out in proportion to length.
 
-**Attributes on merge.** Per-column rule via `agg={column: rule}`; rules are `first`, `sum`,
-`min`, `max`, `mean`, `list`, or a function. The default keeps a value only when all
-members agree, and otherwise leaves it null - never a silently wrong value.
+**Attributes on merge.** The Rust merge-node contract takes a per-column
+rule via `agg={column: rule}`. The default is a first non-null contributor.
+Where order is unspecified, any non-null contributor is valid. Portable
+rules include `first`, `sum`, `min`, `max`, `mean`, `list`, and `set`. Numeric
+reductions skip nulls and NaNs and can vary within floating-point rounding
+error. List and set ordering is unspecified. Other operations move to this
+contract as they are ported.
 
-**Ids.** Ids are unsigned integers. Users may supply them (section 4.1); anything that is
-not a non-negative integer is treated as an attribute. Existing ids are kept wherever a
-feature survives unchanged. New features get ids above the highest in use. When an edge is
-split, all its pieces get new ids; a merged chain of edges gets a new id; a merged group of
-nodes keeps the id of its first member. Lineage records the parents in every case.
+**IDs.** Topology IDs are unsigned integers generated by `snkit`. A
+surviving feature can keep its topology ID. Lineage records how results
+relate to inputs, independently of the user's attributes or the output
+order.
 
 ## 6. Robust and approximate geometry
 
@@ -502,7 +512,7 @@ but it is the slowest part of the library and its failure modes are silent.
 | **Tolerance is not transitive.** A within tolerance of B, and B of C, does not put A within tolerance of C. | `merge_nodes` groups by chains (`A-B-C` all merge) by default: simple and order-independent. It reports the widest group, and `max_spread=` bounds it. |
 | **Moving a line can create a new crossing.** Bending an edge to a node, or inserting a rounded crossing point, shifts it very slightly. | The shift is bounded by the tolerance. Cleaning operations repeat until nothing is left to do (up to a fixed number of passes), so applying one twice gives the same result as once, and this is tested. Snap-rounding to a coordinate grid would give a stronger guarantee and is not yet implemented. |
 | **Edges that overlap along a stretch** rather than crossing at a point. | Not a crossing. `find_crossings` reports only the ends of the shared stretch; `match_edges` handles the overlap. |
-| **Degenerate input**: empty or null geometry, zero-length lines, repeated vertices, multi-part lines, rings. | Dealt with once, at creation, under an explicit option. Afterwards the invariants exclude them. |
+| **Input geometry**: empty or null geometry, zero-length lines, repeated vertices, multi-part lines, rings. | Constructors apply the stated input policy. Zero-length connections and repeated vertices can survive construction. Unsupported types require explicit conversion. |
 | **Geographic coordinates.** A tolerance in degrees is a different distance east-west than north-south. | Operations taking a distance raise on a geographic CRS, with a pointer to `to_crs` and `estimate_utm_crs` (`#18`). Geodesic distance in the kernel is a later option. |
 | **Z coordinates.** | Dropped at creation, for now. Matching is 2D; `condition` can compare a level attribute. Carrying Z through and interpolating it at cuts is future work. |
 
@@ -513,10 +523,9 @@ but it is the slowest part of the library and its failure modes are silent.
 - **Shared conformance cases**, in the `conformance` directory. Each case is a small JSON
   file: an operation or kernel function, its parameters, its input and the expected
   result. They are data, not Python, so an implementation in any language can run the same
-  cases. There are 139 for the operations, which the Python package runs, and 45 for the
-  functions of the kernel, which the kernel itself, the Python package and the JavaScript
-  and R bindings all run. The operation cases are drawn, one figure each with a note on
-  what it shows, on the [examples page](examples.md), which is generated from the files.
+  cases. The Python package runs the operation cases. Rust and Python run
+  the array-kernel cases. The operation cases are drawn on the [examples
+  page](examples.md), which is generated from the files.
 - **Property tests** over randomly generated networks:
   - invariants hold after every operation;
   - cleaning operations are idempotent;
@@ -527,8 +536,9 @@ but it is the slowest part of the library and its failure modes are silent.
 - **Degenerate inputs**, each with a named expected behaviour: empty network, single edge,
   self-loop, parallel edges, ring, self-crossing edge, node exactly on a vertex, crossing
   exactly at an end point, three edges through one point.
-- **Benchmarks** (`#61`): `benchmarks/bench.py` times each operation on a synthetic grid of
-  any size. Still to do: a real extract, and tracking results over time.
+- **Benchmarks** (`#61`): `benchmarks/bench.py` times operations on a synthetic
+  grid. `benchmarks/benchmark_osm_roads.py` records the digest and environment
+  for a pinned real extract.
 
 ## 8. Performance and other languages
 
@@ -541,21 +551,22 @@ but it is the slowest part of the library and its failure modes are silent.
 
 ### A kernel over flat arrays
 
-The kernel sees only:
+The geometry routines use:
 
 - node coordinates: one `float64` array, two columns;
 - edge ends: two integer arrays indexing into nodes;
 - edge geometry: one coordinate array plus an offsets array (the GeoArrow linestring
   layout).
 
-It never sees attributes. Matchers return index arrays; edits return new arrays plus
-lineage as index arrays. The host language then moves attributes with a single `take` per
-table. This one decision gives:
+Matchers and geometry edits use index arrays so they can iterate over
+numeric data in bulk. Arrow tables supply IDs and attributes at the
+operation boundary. The Rust operation owns the rules for carrying those
+attributes and producing lineage as each operation is ported. Working with
+arrays allows:
 
 - every operation as a few bulk passes: index build, bulk query, sort, scatter;
-- zero-copy exchange with anything that speaks Arrow (GeoPandas, R `sf`/`geoarrow`,
-  DuckDB, JavaScript);
-- a narrow interface to reimplement: arrays in, arrays out, no object model.
+- buffer sharing where the Arrow encoding and ownership allow it;
+- the same geometry routines behind Python, Arrow, and GeoParquet entry points.
 
 The kernel is written in Rust, in the `kernel` directory, and compiled into the Python
 package as `snkit._native`. It has its own spatial index (a static R-tree packed along a
@@ -585,15 +596,15 @@ two lines run alongside each other. That last is now exact - each segment of one
 clipped against the region within tolerance of each segment of the other - where it used
 to go through a polygon approximating a buffer.
 
-**GEOS, and Shapely.** The kernel does not use GEOS, and that is deliberate now that
-bindings for R and JavaScript exist. A kernel that needed GEOS would need it built for
-WebAssembly, where it is large and awkward to ship, and would tie the R package to a system
-library; without it the kernel compiles to 350 KB of WebAssembly with nothing else to
-install. Shapely remains a dependency of the Python package only, for what it is good at:
-turning the geometry objects of a GeoDataFrame into arrays and back, in bulk, where
-GeoDataFrames come in and go out. Nothing between those two points uses it.
+**GEOS and Shapely.** The Rust kernel has its own spatial index and geometry
+routines. The Python adapter uses Shapely when converting geometry objects
+to arrays and back. The portable cases can test future adapters against
+the same results.
 
 ### Measurements
+
+The following are baseline measurements from before the Arrow-backed
+operation migration.
 
 All on one machine with 4 cores and 15 GB, one run each, in seconds.
 
@@ -675,10 +686,11 @@ copy through Python:
 | A query engine: SedonaDB, DuckDB | Pass the query result itself | Whatever the engine prunes; filters and joins are written in SQL |
 | A GeoDataFrame | Pass it, or `gdf.to_arrow()` | - |
 
-`snkit.from_edges`, `from_nodes_and_edges` and `from_topology` accept any of these and give
-an `ArrayNetwork`. Going out, a network gives Arrow tables with GeoArrow geometry that
-share its coordinate memory, and `to_parquet` writes GeoParquet with native geometry,
-sorted along a space-filling curve so that the statistics of each row group describe a
+`snkit.from_edges`, `from_nodes_and_edges` and `from_topology` accept these
+sources. For Arrow input the result is an `ArrayNetwork`. Going out, a
+network gives Arrow tables with GeoArrow geometry. Compatible buffers can
+be shared. `to_parquet` writes GeoParquet with native geometry, sorted along
+a space-filling curve so that the statistics of each row group describe a
 small area.
 
 SedonaDB and pyogrio are both tested as sources. Neither is required: pyarrow alone reads
@@ -746,26 +758,28 @@ size of the network.
 
 ### Other operations on a network on disk
 
-Three more things run on a network on disk (`snkit.tiled`), each giving the same result as
-its counterpart in memory:
+The `snkit.tiled` module provides explicit file-to-file workflows. The
+goal is the same operation semantics in both modes, with equivalent
+topology and lineage across differences in generated IDs and output order.
 
 - **Tiles in parallel.** `build_network(..., workers=4)` works on several tiles at once,
-  each in a process of its own, and writes byte-for-byte the same files. Each tile finds
+  each in a process of its own. Each tile finds
   its nodes without knowing how many the tiles before it found - nodes are named by tile
   and position until the counts are in - which is what makes the tiles independent.
 - **Merging near nodes**, `merge_nodes(network, destination, tolerance)`. Tiles overlap by
   the tolerance: a node is given to every tile within tolerance of it, and a pair is
   reported by the tile that holds the node with the lower id, so each pair is found once.
-  Chains of near nodes that run across tiles are joined afterwards, over the pairs. Only
-  the nodes that take part in a merge are then held in memory while both files are
-  rewritten a row group at a time. `build_network(..., tolerance=...)` builds and then
-  merges.
+  Chains of near nodes that run across tiles require global grouping. The
+  first Rust merge slice tests streaming pairs and rewriting row groups
+  with a tracked memory and scratch budget. `build_network(..., tolerance=...)`
+  builds and then merges.
 - **Connected components**, `label_components(network, destination)`. Connectivity belongs
   to the whole network and cannot be worked out in tiles, so the edges are read through
   once, in batches, into a union-find that takes twelve bytes for each node.
 
-Measured on the network of 28 million nodes and 25 million edges built from 10 million
-lines above (one run each, on a machine that was also doing other work):
+The earlier implementation measured these results on the network of 28
+million nodes and 25 million edges built from 10 million lines above (one
+run each, on a machine that was also doing other work):
 
 | | Time | Peak memory |
 | --- | --- | --- |
@@ -793,15 +807,15 @@ it in memory.
    from them.
 8. *The remaining geometry in the kernel* (done): simplification, line distance and
    edge-to-edge matching.
-9. *Bindings for other languages* (done for the kernel): JavaScript through WebAssembly and
-   R through extendr, in `bindings/`. Each is one function that reaches every kernel
-   function by name, and each passes the kernel's conformance cases.
-10. *The operations themselves in the kernel.* The operations of section 4 combine kernel
-    functions with rules about ids, attributes and tolerances, and those rules are still
-    written in Python. Until they move into Rust, behind the same kind of entry point, the
-    other languages have the kernel but not `merge_nodes` or `split_edges_at_crossings`.
-    The 139 operation cases are the specification for that move. **This is the next step.**
-11. *What remains out of core*: linking nodes to edges, and merging edges.
+9. *Move the operation rules into Rust.* Start with Arrow-backed node merge,
+   including attributes, lineage, and an explicit node-pair input. Check its
+   contract in both execution modes before porting further operations.
+10. *Expand operation coverage.* Port the remaining edits and matchers
+    incrementally. Promote more file-to-file workflows where they pass the
+    same contract.
+11. *Revisit language adapters* when there is a named workflow to support.
+    The prototype JavaScript and R bindings have been retired. The kernel
+    dispatch interface and portable conformance cases remain.
 
 ### Packaging
 
@@ -858,7 +872,7 @@ How the old names map to the new:
 
 ## 10. Decisions
 
-These were open questions; all are now decided, and the rest of this document follows them.
+The [architecture decisions](architecture.md) record the current contract.
 
 1. **Where this lives.** In `snkit` itself, as version 2.0, with the old functions kept and
    rebuilt on the same kernel - not a separate package.
@@ -868,9 +882,8 @@ These were open questions; all are now decided, and the rest of this document fo
 3. **Node position on merge.** The centroid by default; `position="first"` for the position
    of the first member.
 4. **Column names.** Fixed as `id`, `from_id`, `to_id`, not configurable per call.
-5. **Id type.** Unsigned integers. A supplied column is used as ids only if it holds
-   non-negative integers; otherwise it is converted to integers for the topology and kept
-   as an ordinary attribute (sections 4.1 and 5).
+5. **ID type.** Unsigned integers owned by `snkit`. Source IDs remain
+   separate attributes (sections 4.1 and 5).
 6. **Directed networks.** A `directed` flag on the operations where it matters, not a
    property stored on the `Network`.
 7. **Kernel language.** Rust, as the only implementation of the kernel (section 8).
@@ -879,20 +892,17 @@ These were open questions; all are now decided, and the rest of this document fo
 
 ## 11. Implementation status
 
-Implemented and tested: everything in section 4, the matchers, lineage, attribute rules,
-validation, networks held in arrays, Arrow and file reading and writing, building and
-working out of core, conformance cases, bindings to the kernel for JavaScript and R, and
-the benchmark scripts.
-
-Not yet done, in rough order of value:
+The geometry kernel, Python operations, Arrow and GeoParquet adapters,
+portable conformance cases, and benchmarks provide the base. The
+[architecture decisions](architecture.md)
+defines the next migration and its verification. Further work includes:
 
 - linking nodes to edges, and merging edges, out of core (section 8);
-- the operations themselves in the kernel, so that other languages have them (section 8);
+- more high-level operations in Rust (section 8);
 - snap-rounding to a coordinate grid (section 6);
 - Z coordinates carried through operations;
 - parent intervals in lineage (which stretch of the parent each piece of an edge covers);
-- joining `b`'s attributes onto shared edges in `union`;
-- reading Arrow streams in the JavaScript and R bindings, which take plain arrays.
+- joining `b`'s attributes onto shared edges in `union`.
 
 Known limits:
 

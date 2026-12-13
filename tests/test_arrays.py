@@ -112,6 +112,65 @@ def test_arrow_input_with_unusable_geometry():
         snkit.from_edges(pa.table({"k": [1]}))
 
 
+@pytest.mark.parametrize("geometry", [shapely.MultiPoint([(0, 0), (1, 1)]), shapely.box(0, 0, 1, 1)])
+def test_native_arrow_uses_declared_geometry_kind(geometry):
+    source = geopandas.GeoDataFrame(geometry=[geometry])
+    for data in (source, source.to_arrow(geometry_encoding="WKB"), source.to_arrow(geometry_encoding="geoarrow")):
+        with pytest.raises(ValueError, match="not usable as edges"):
+            snkit.from_edges(data)
+        assert snkit.from_edges(data, invalid="drop").edges.empty
+
+
+def test_arrow_geoparquet_schema_can_declare_non_line_geometry():
+    import json
+
+    source = pa.table(geopandas.GeoDataFrame(geometry=[shapely.MultiPoint([(0, 0), (1, 1)])]).to_arrow(
+        geometry_encoding="geoarrow"
+    ))
+    field = source.schema.field("geometry").with_metadata(None)
+    metadata = {"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {"encoding": "multipoint"}}}
+    source = pa.Table.from_arrays([source["geometry"]], schema=pa.schema([field], metadata={"geo": json.dumps(metadata)}))
+    with pytest.raises(ValueError, match="not usable as edges"):
+        snkit.from_edges(source)
+
+
+def test_multipart_invalid_policy_agrees_across_formats():
+    source = geopandas.GeoDataFrame(
+        {"k": [1, 2]},
+        geometry=[
+            MultiLineString([[(0, 0), (1, 0)], [(3, 0), (float("inf"), 0)]]),
+            MultiLineString([[(1, 0), (1, 0)]]),
+        ],
+    )
+    for data in (source, source.to_arrow(geometry_encoding="WKB"), source.to_arrow(geometry_encoding="geoarrow")):
+        network = snkit.from_edges(data, invalid="drop")
+        assert network.edges["k"].tolist() == [2]
+        assert network.edges[["from_id", "to_id"]].values.tolist() == [[0, 0]]
+
+
+def test_from_topology_can_infer_an_arrow_edge_with_null_or_absent_geometry():
+    nodes = geopandas.GeoDataFrame({"id": [9, 3]}, geometry=[Point(0, 0), Point(1, 0)]).to_arrow()
+    attrs = pa.table({"from_id": [9], "to_id": [3]})
+    for edges in (attrs, attrs.append_column("geometry", pa.nulls(1))):
+        network = snkit.from_topology(nodes, edges, infer_missing_geometry=True)
+        assert snkit.validate(network) == []
+        assert network.edges.geometry[0] == LineString([(0, 0), (1, 0)])
+        assert network.edges.geometry_inferred.tolist() == [True]
+        assert network.edges.from_id_original.tolist() == [9]
+
+
+def test_read_network_preserves_sparse_topology_ids_from_storage():
+    nodes = geopandas.GeoDataFrame({"id": [7, 42]}, geometry=[Point(0, 0), Point(1, 0)]).to_arrow()
+    edges = geopandas.GeoDataFrame(
+        {"id": [105], "from_id": [7], "to_id": [42]}, geometry=[LineString([(0, 0), (1, 0)])]
+    ).to_arrow()
+    network = snkit.read_network(nodes, edges)
+    assert snkit.validate(network) == []
+    assert network.nodes.id.tolist() == [7, 42]
+    assert network.edges[["id", "from_id", "to_id"]].values.tolist() == [[105, 7, 42]]
+    assert "id_original" not in network.nodes
+
+
 def test_from_nodes_and_edges_and_from_topology_take_arrow():
     nodes = geopandas.GeoDataFrame({"kind": ["depot"]}, geometry=[Point(1, 1)]).to_arrow()
     edges = lines_table(None).to_arrow()

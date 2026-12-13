@@ -30,14 +30,18 @@ fn find(parent: &mut [u32], mut i: u32) -> u32 {
 pub fn link(parent: &mut [u32], a: &[i64], b: &[i64]) {
     assert_eq!(a.len(), b.len());
     for (&x, &y) in a.iter().zip(b) {
-        let root_x = find(parent, x as u32);
-        let root_y = find(parent, y as u32);
-        // the lower position becomes the root, so a root is the lowest in its set
-        if root_x < root_y {
-            parent[root_y as usize] = root_x;
-        } else if root_y < root_x {
-            parent[root_x as usize] = root_y;
-        }
+        link_pair(parent, x as u32, y as u32);
+    }
+}
+
+pub(crate) fn link_pair(parent: &mut [u32], x: u32, y: u32) {
+    let root_x = find(parent, x);
+    let root_y = find(parent, y);
+    // The root is always the lowest position in its set.
+    if root_x < root_y {
+        parent[root_y as usize] = root_x;
+    } else if root_y < root_x {
+        parent[root_x as usize] = root_y;
     }
 }
 
