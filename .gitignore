@@ -42,3 +42,7 @@ kernel/target
 # local agent skills
 .agents/
 .claude/
+
+# conformance case files, written by conformance/generate.py
+conformance/kernel/
+conformance/operations/

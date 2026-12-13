@@ -1,9 +1,10 @@
 """Run the conformance cases and check that the gallery can be generated.
 
-The cases are data files in ``conformance/``; see ``conformance/README.md``.
+The cases are defined in ``conformance/generate.py``; see ``conformance/README.md``.
 """
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ sys.path.insert(0, str(ROOT / "conformance"))
 import generate  # noqa: E402
 import run  # noqa: E402
 
-CASES = run.load_cases()
+CASES = generate.CASES
 
 
 def make_examples():
@@ -32,7 +33,9 @@ def test_there_are_cases_of_both_tiers():
 
 @pytest.mark.parametrize("name", list(CASES))
 def test_case(name):
-    case = CASES[name]
+    # build checks the inputs and results are valid networks; the comparison
+    # then checks the case gives the same result once written as JSON
+    case = json.loads(generate.dumps(generate.build(name, CASES[name])))
     problems = run.compare(run.run_case(case), case["expected"])
     assert not problems, "\n".join(problems)
 
@@ -42,11 +45,17 @@ def test_every_kernel_function_has_cases():
     assert covered == set(run.KERNEL_OUTPUTS)
 
 
-def test_case_files_are_what_generate_writes():
-    assert set(CASES) == set(generate.CASES)
-    for name, definition in generate.CASES.items():
-        text = (run.ROOT / f"{name}.json").read_text(encoding="utf-8")
-        assert text == generate.dumps(generate.build(name, definition)) + "\n", name
+def test_generate_writes_the_cases_and_removes_stale_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(run, "ROOT", tmp_path)
+    stale = tmp_path / "kernel" / "old" / "gone.json"
+    stale.parent.mkdir(parents=True)
+    stale.touch()
+    (tmp_path / "operations").mkdir()
+
+    generate.main()
+
+    assert not stale.parent.exists()
+    assert list(run.load_cases(root=tmp_path)) == sorted(CASES)
 
 
 def test_compare_notices_differences():

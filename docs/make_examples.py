@@ -63,9 +63,9 @@ INTRO = """\
 # Examples
 
 Every operation, on networks small enough to check by eye. Each example is one of the
-conformance cases in the `conformance` directory of the repository: a data file giving an
-input, parameters and the expected result, which the tests run. The figures and this page
-are drawn from those files by `docs/make_examples.py`, so they cannot drift apart.
+conformance cases defined in `conformance/generate.py` in the repository: an input,
+parameters and the expected result, which the tests run. The figures and this page are
+drawn from those cases by `docs/make_examples.py`, so they cannot drift apart.
 
 How to read a figure:
 
@@ -112,14 +112,9 @@ FONT = 7.5
 
 def ordered_cases() -> Dict[str, Dict[str, Any]]:
     """Operation-level cases by name, in the order they are defined in generate.py"""
-    cases = run.load_cases("operations")
-    try:
-        import generate
+    import generate
 
-        position = {name: index for index, name in enumerate(generate.CASES)}
-    except Exception:  # the page can still be built from the files alone
-        position = {}
-    return dict(sorted(cases.items(), key=lambda item: (position.get(item[0], len(position)), item[0])))
+    return generate.built("operations")
 
 
 def image_name(name: str) -> str:
@@ -235,7 +230,7 @@ def render_page(cases: Dict[str, Dict[str, Any]]) -> str:
                     "",
                 ]
                 lines += _tables(case)
-                lines += [f"Case file: `conformance/{name}.json`", ""]
+                lines += [f"Case: `{name}`", ""]
     lines.append(OUTRO)
     return "\n".join(lines)
 

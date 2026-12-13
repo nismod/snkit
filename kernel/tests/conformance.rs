@@ -1,5 +1,8 @@
 //! Run the kernel-tier conformance cases (`conformance/kernel` at the top of
 //! the repository) through `dispatch::call`, as a binding to another language would.
+//!
+//! The case files are not kept in the repository. Write them first with
+//! `python conformance/generate.py`; without them `kernel_cases` is skipped.
 
 use std::fs;
 use std::path::Path;
@@ -42,6 +45,10 @@ fn numbers(value: &Value) -> Vec<f64> {
 #[test]
 fn kernel_cases() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../conformance/kernel");
+    if !root.is_dir() {
+        eprintln!("skipped: no case files; write them with `python conformance/generate.py`");
+        return;
+    }
     let mut covered = Vec::new();
     let mut count = 0;
     for folder in fs::read_dir(&root).unwrap() {

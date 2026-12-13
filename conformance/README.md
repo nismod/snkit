@@ -1,10 +1,18 @@
 # Conformance cases
 
-Small cases that pin down what each operation of snkit does, as data. Each case is one JSON
+Small cases that show what each operation of snkit does, as data. Each case is one JSON
 file: an input, some parameters and the expected result. They are not Python, so an
 implementation or binding in any language can run the same cases, and they are small enough
 to check by eye. They are drawn, one figure a case, in the documentation page
 `docs/source/examples.md`.
+
+The case files are not kept in the repository. The cases are defined in `generate.py`,
+which fills in each expected result by running snkit. Write the files with:
+
+    python conformance/generate.py
+
+The expected results are therefore whatever the current code returns. Nothing compares
+them with an earlier version, so read the file of a case you add or change.
 
 There are two tiers:
 
@@ -16,9 +24,10 @@ There are two tiers:
 
 | File | Does |
 | --- | --- |
-| `run.py` | Loads the cases, runs them against the Python package and compares. `python conformance/run.py` runs them all. |
-| `generate.py` | Writes every case file from definitions in Python. |
-| `../tests/test_conformance.py` | Runs every case as a test. |
+| `generate.py` | Defines every case in Python and writes the case files. |
+| `run.py` | Loads the case files, runs them against the Python package and compares. `python conformance/run.py` runs them all. |
+| `../tests/test_conformance.py` | Builds and runs every case as a test. |
+| `../kernel/tests/conformance.rs` | Runs the kernel case files in Rust, when they have been written. |
 | `../docs/make_examples.py` | Draws the figures and writes the documentation page. |
 
 ## The files

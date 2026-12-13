@@ -520,12 +520,13 @@ but it is the slowest part of the library and its failure modes are silent.
 
 - **Worked examples as tests.** Every example in section 4 is a test (`tests/test_api.py`),
   and every public function has a small example in its docstring, also run as a test.
-- **Shared conformance cases**, in the `conformance` directory. Each case is a small JSON
-  file: an operation or kernel function, its parameters, its input and the expected
-  result. They are data, not Python, so an implementation in any language can run the same
-  cases. The Python package runs the operation cases. Rust and Python run
-  the array-kernel cases. The operation cases are drawn on the [examples
-  page](examples.md), which is generated from the files.
+- **Shared conformance cases**, defined in `conformance/generate.py`. Each case is an
+  operation or kernel function, its parameters, its input and the expected result, which
+  is filled in by running snkit. `generate.py` writes each case as a small JSON file, so
+  an implementation in any language can run the same cases. The files are not kept in the
+  repository. The Python package runs the operation cases. Rust and Python run the
+  array-kernel cases. The operation cases are drawn on the [examples page](examples.md),
+  which is generated from the cases.
 - **Property tests** over randomly generated networks:
   - invariants hold after every operation;
   - cleaning operations are idempotent;

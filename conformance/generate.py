@@ -1,17 +1,21 @@
-"""Write the conformance case files.
+"""Define the conformance cases and write them as files.
 
 Each case is defined below: its input and parameters, a title and a note. The
-expected result is filled in by running snkit, and the case is written to
-``conformance/operations/<operation>/<name>.json`` or
-``conformance/kernel/<function>/<name>.json``. Files of cases that are no
-longer defined are removed, so the directories always match this script.
+expected result is filled in by running snkit. The Python tests and the
+examples page take the cases from here with ``built``.
+
+The case files are not kept in the repository. Write them for the Rust kernel
+tests, or for another implementation to run, with:
 
     python conformance/generate.py
 
+A case goes to ``conformance/operations/<operation>/<name>.json`` or
+``conformance/kernel/<function>/<name>.json``. Files of cases that are no
+longer defined are removed, so the directories always match this script.
+
 To add a case, add a call to ``op`` or ``kern`` below, run the script, and
-read the file it writes: the expected result is only worth having once it
-has been checked against the geometry, by eye. Then run
-``python docs/make_examples.py`` to redraw the catalogue of examples.
+read the file it writes: check the expected result against the geometry, by
+eye.
 """
 
 from __future__ import annotations
@@ -1993,6 +1997,18 @@ def build(key: str, case: Dict[str, Any]) -> Dict[str, Any]:
         problems = snkit.validate(run.network_from_json(actual))
         assert not problems, f"{key}: result is not a valid network: {problems}"
     return case
+
+
+def built(tier: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """Every case with its expected result, as it reads from its file, in the order defined.
+
+    ``tier`` limits it to ``"operations"`` or ``"kernel"``.
+    """
+    return {
+        key: json.loads(dumps(build(key, case)))
+        for key, case in CASES.items()
+        if tier is None or key.startswith(f"{tier}/")
+    }
 
 
 def main() -> None:
