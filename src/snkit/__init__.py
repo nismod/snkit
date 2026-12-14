@@ -1,6 +1,6 @@
 """snkit - a spatial networks toolkit"""
 
-from importlib.metadata import version, PackageNotFoundError
+from importlib.metadata import PackageNotFoundError, version
 
 # Define what is accessible directly on snkit, when a client writes::
 #   from snkit import Network
