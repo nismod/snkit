@@ -703,7 +703,7 @@ def drop_duplicate_geometries(
     if subset is None:
         subset = [gdf.geometry.name]
     else:
-        subset = list(set(subset) + set([gdf.geometry.name]))
+        subset = list(set(subset) | {gdf.geometry.name})
     return gdf.drop_duplicates(subset=subset, keep=keep)
 
 
@@ -1132,161 +1132,406 @@ def add_component_ids(network: Network, id_col: str = "component_id") -> Network
     return network
 
 
-def merge_networks(networks: List[Network], id_col: str = "id") -> Network:
-    """Merge multiple networks, identifying duplicate nodes at shared locations.
+def merge_networks(
+    networks: List[Network],
+    id_col: str = "id",
+    component_col: str = "component_id",
+) -> Network:
+    """Merge multiple networks, joining them at nodes with a shared location.
 
-    Shared nodes are matched by exact geometry. Existing node ids are preserved
-    where possible, but ids that would otherwise collide for distinct geometries
-    are renamed. Edge ids are preserved where possible, but renamed if they
-    would otherwise collide. If topology columns are present, edge endpoints are
-    remapped to the merged node ids.
+    Use this to rejoin a network that was split, for example geographically
+    or by layer, and has shared nodes at border crossings or junctions.
 
-    Before merging, each input network's own id_col is checked for null or
-    duplicated values (warning if found), null ids are filled with an empty
-    string or 0 depending on the column's dtype, and ids are made unique within
-    that network.
+    Nodes are shared if their geometries are exactly equal. Consider running
+    `round_geometries` or `snap_nodes` first if coordinates might differ
+    slightly. Each shared location gives one node in the result, which takes
+    the whole row from the earliest network in the list. Its id is the first
+    non-null id found at that location, in network order.
+
+    An id which is already used by an earlier network at a different location
+    is renamed: string ids get a numeric suffix (`node_0_1`), numeric ids get
+    the next unused integer. Edge ids are treated in the same way. Null ids
+    are left null: run `add_ids` afterwards to fill them.
+
+    If edges have `from_id` and `to_id` columns, these are updated to follow
+    any node ids that changed. Values which are null or do not match a node id
+    in the same network are left as they are.
+
+    An edge is dropped if an earlier network has an edge with exactly the same
+    geometry. Edges with equal geometry within one network are all kept, and
+    so are edges with reversed geometry.
+
+    If nodes have a `component_col` column, labels are updated to account for
+    components which are joined by the merge, and numbered from 1 in descending
+    order of node count (as `add_component_ids` would). Edges with the column
+    are relabelled to match. This does not need `from_id` and `to_id`.
+
+    The result has a new index on nodes and edges. Warnings report any ids
+    renamed or left null, nodes collapsed within one network, edge endpoints
+    which could not be matched to a node id, and networks without a CRS.
 
     Parameters
     ----------
+    networks : list of Network
     id_col : default "id"
         Column name used to identify nodes and edges
-    """
+    component_col : default "component_id"
+        Column name used to label connected components
 
-    n = len(networks)
-    if n == 0:
+    Raises
+    ------
+    ValueError
+        If, within one network's nodes or edges, non-null ids are duplicated;
+        if any geometry is null or empty; if ids are numeric in one network
+        and not in another; if networks have different CRS; or if
+        `component_col` is present for some nodes (or edges) and missing or
+        null for others.
+    """
+    if len(networks) == 0:
         warnings.warn("Merging zero networks to return empty network.")
         return Network()
-    if n == 1:
-        return networks[0].copy()
 
-    used_node_ids: Set[Any] = set()
-    used_edge_ids: Set[Any] = set()
+    crs = _merge_common_crs(networks)
+    nodes, node_net, node_id_kind = _merge_stack(
+        [network.nodes for network in networks], "nodes", id_col, crs
+    )
+    edges, edge_net, edge_id_kind = _merge_stack(
+        [network.edges for network in networks], "edges", id_col, crs
+    )
+    n_renamed = 0
+    n_null = 0
 
-    def make_unique_id(id_value: Any, used_ids: Set[Any]) -> Any:
-        if id_value not in used_ids:
-            return id_value
+    # Identify nodes by location: location_codes numbers each distinct geometry
+    # in order of first appearance, and first_pos gives the row which is kept.
+    location_codes, locations = pandas.factorize(nodes.geometry.to_wkb())
+    first_pos = np.flatnonzero(~pandas.Series(location_codes).duplicated().to_numpy())
+    n_collapsed = int(
+        pandas.DataFrame({"network": node_net, "location": location_codes})
+        .duplicated()
+        .sum()
+    )
+    merged_nodes = nodes.iloc[first_pos].reset_index(drop=True)
 
-        suffix = 1
-        candidate = f"{id_value}_{suffix}"
-        while candidate in used_ids:
-            suffix += 1
-            candidate = f"{id_value}_{suffix}"
-        return candidate
+    # Lookup from (network, node id) to the id of the merged node
+    node_lookup = pandas.MultiIndex.from_arrays([[], []])
+    node_lookup_ids = np.array([], dtype=object)
 
-    def prepare_ids(ids: "pandas.Series[Any]", label: str) -> "pandas.Series[Any]":
-        # warn about null/duplicate ids within a single network's frame,
-        null_mask = ids.isna()
-        if null_mask.any():
-            warnings.warn(
-                f"{label}: found {int(null_mask.sum())} null {id_col}(s) before merging."
-            )
-        duplicated_mask = ids.duplicated(keep=False) & ~null_mask
-        if duplicated_mask.any():
-            dup_values = sorted({str(value) for value in ids[duplicated_mask]})
-            warnings.warn(
-                f"{label}: found duplicated {id_col}s before merging: {dup_values}"
-            )
-
-        # fill nulls with a dtype-appropriate placeholder
-        fill_value = 0 if pandas.api.types.is_numeric_dtype(ids) else ""
-        filled = ids.fillna(fill_value)
-
-        # make ids unique within that frame
-        seen: Set[Any] = set()
-        unique_values = []
-        for value in filled:
-            unique_value = make_unique_id(value, seen)
-            seen.add(unique_value)
-            unique_values.append(unique_value)
-        return pandas.Series(unique_values, index=ids.index)
-
-    # Normalise to a single geometry column name across all networks first:
-    # concatenating frames whose active geometry columns have different
-    # names would otherwise leave each network's geometry in a different
-    # column, so groupby/drop_duplicates would treat those rows as having
-    # no geometry at all rather than matching them correctly.
-    node_geom_col = geometry_column_name(networks[0].nodes)
-    any_node_has_id = any(id_col in network.nodes.columns for network in networks)
-
-    labeled_node_frames = []
-    for network_idx, network in enumerate(networks):
-        nodes = network.nodes.copy()
-        if geometry_column_name(nodes) != node_geom_col:
-            nodes = nodes.rename_geometry(node_geom_col)
-        if any_node_has_id:
-            if id_col not in nodes.columns:
-                nodes[id_col] = None
-            if not nodes.empty:
-                nodes[id_col] = prepare_ids(
-                    nodes[id_col], f"merge_networks: nodes in network {network_idx}"
-                )
-        nodes["_source_network"] = network_idx
-        nodes["_source_id"] = nodes[id_col] if any_node_has_id else None
-        labeled_node_frames.append(nodes)
-
-    all_nodes = pandas.concat(labeled_node_frames, axis=0, sort=False)
-    all_nodes.reset_index(drop=True, inplace=True)
-    geom_col = node_geom_col
-
-    # Group by geometry using the same equality/hashing that
-    # drop_duplicate_geometries relies on, to assign a canonical id per
-    # shared location and record how each network's original ids map to it.
-    node_id_map: Dict[Tuple[int, Any], Any] = {}
-    canonical_id_by_geom: Dict[Any, Any] = {}
-    for geom, group in all_nodes.groupby(geom_col, sort=False):
-        assigned_id = next(
-            (
-                original_id
-                for original_id in group["_source_id"]
-                if original_id is not None and not pandas.isna(original_id)
-            ),
-            None,
+    if id_col in nodes.columns:
+        ids = nodes[id_col]
+        with_id = np.flatnonzero(ids.notna().to_numpy())
+        # first row with an id at each location, which provides the merged id
+        source = pandas.Series(with_id).groupby(location_codes[with_id]).first()
+        merged_ids = ids.iloc[source.to_numpy()]
+        merged_ids.index = source.index
+        merged_ids = merged_ids.reindex(range(len(locations)))
+        # earlier rows have priority to keep their id if ids collide
+        priority = source.sort_values().index.to_numpy()
+        merged_ids, n = _merge_unique_ids(
+            merged_ids, priority, ids, node_id_kind == "numeric"
         )
-        if assigned_id is not None:
-            assigned_id = make_unique_id(assigned_id, used_node_ids)
-            used_node_ids.add(assigned_id)
-        canonical_id_by_geom[geom] = assigned_id
-        for network_idx, original_id in zip(
-            group["_source_network"], group["_source_id"]
-        ):
-            if original_id is not None and not pandas.isna(original_id):
-                node_id_map[(network_idx, original_id)] = assigned_id
+        n_renamed += n
+        n_null += int(merged_ids.isna().sum())
+        merged_nodes[id_col] = merged_ids.set_axis(merged_nodes.index)
 
-    nodes = drop_duplicate_geometries(all_nodes)
-    nodes.reset_index(drop=True, inplace=True)
-    if any_node_has_id:
-        nodes[id_col] = nodes[geom_col].map(canonical_id_by_geom)
-    nodes = nodes.drop(columns=["_source_network", "_source_id"])
+        node_lookup = pandas.MultiIndex.from_arrays(
+            [node_net[with_id], ids.iloc[with_id]]
+        )
+        lookup_ids = merged_ids.iloc[location_codes[with_id]]
+        if pandas.api.types.is_integer_dtype(ids.dtype):
+            lookup_ids = lookup_ids.astype(ids.dtype)
+        node_lookup_ids = lookup_ids.to_numpy(dtype=object)
 
-    edge_geom_col = geometry_column_name(networks[0].edges)
-    any_edge_has_id = any(id_col in network.edges.columns for network in networks)
+    # Keep an edge unless an earlier network has the same geometry
+    if len(edges):
+        edge_codes, _ = pandas.factorize(edges.geometry.to_wkb())
+        first_net = pandas.Series(edge_net).groupby(edge_codes).transform("min")
+        keep = edge_net == first_net.to_numpy()
+        edges = edges[keep].reset_index(drop=True)
+        edge_net = edge_net[keep]
 
-    remapped_edge_frames: List[GeoDataFrame] = []
+    if id_col in edges.columns:
+        edge_ids, n = _merge_unique_ids(
+            edges[id_col],
+            np.arange(len(edges)),
+            edges[id_col],
+            edge_id_kind == "numeric",
+        )
+        n_renamed += n
+        n_null += int(edge_ids.isna().sum())
+        edges[id_col] = edge_ids
+
+    n_unmatched = 0
+    if {"from_id", "to_id"}.issubset(edges.columns):
+        for col in ("from_id", "to_id"):
+            edges[col], n = _merge_remap(
+                edges[col], edge_net, node_lookup, node_lookup_ids
+            )
+            n_unmatched += n
+
+    _merge_components(
+        nodes, node_net, location_codes, first_pos, merged_nodes, edges, edge_net,
+        component_col,
+    )  # fmt: skip
+
+    if n_renamed:
+        warnings.warn(
+            f"merge_networks: renamed {n_renamed} {id_col} value(s) which were "
+            "already used by an earlier network."
+        )
+    if n_null:
+        warnings.warn(
+            f"merge_networks: {n_null} node(s) or edge(s) have a null {id_col}. "
+            "Use add_ids to set new ids."
+        )
+    if n_collapsed:
+        warnings.warn(
+            f"merge_networks: dropped {n_collapsed} node(s) at the same location "
+            "as another node in the same network."
+        )
+    if n_unmatched:
+        warnings.warn(
+            f"merge_networks: left {n_unmatched} from_id or to_id value(s) "
+            f"unchanged, which are null or do not match a node {id_col} in the "
+            "same network."
+        )
+
+    return Network(merged_nodes, edges)
+
+
+def _merge_common_crs(networks: List[Network]) -> Optional[pyproj.CRS]:
+    """Find the CRS shared by all non-empty nodes and edges, or None if none is set"""
+    crs = None
+    crs_label = ""
+    missing = []
     for network_idx, network in enumerate(networks):
-        edges = network.edges.copy()
-        if geometry_column_name(edges) != edge_geom_col:
-            edges = edges.rename_geometry(edge_geom_col)
-        if any_edge_has_id:
-            if id_col not in edges.columns:
-                edges[id_col] = None
-            if not edges.empty:
-                edges[id_col] = prepare_ids(
-                    edges[id_col], f"merge_networks: edges in network {network_idx}"
+        for kind, frame in (("nodes", network.nodes), ("edges", network.edges)):
+            if frame.empty:
+                continue
+            label = f"{kind} in network {network_idx}"
+            if frame.crs is None:
+                missing.append(label)
+            elif crs is None:
+                crs = frame.crs
+                crs_label = label
+            elif frame.crs != crs:
+                raise ValueError(
+                    f"merge_networks: {label} have CRS {frame.crs.name!r} but "
+                    f"{crs_label} have CRS {crs.name!r}. Use to_crs to give all "
+                    "networks the same CRS before merging."
                 )
-                renamed_ids = []
-                for original_id in edges[id_col]:
-                    unique_id = make_unique_id(original_id, used_edge_ids)
-                    used_edge_ids.add(unique_id)
-                    renamed_ids.append(unique_id)
-                edges[id_col] = renamed_ids
-        if not edges.empty and {"from_id", "to_id"}.issubset(edges.columns):
-            edges["from_id"] = edges["from_id"].apply(
-                lambda value, idx=network_idx: node_id_map.get((idx, value), value)
-            )
-            edges["to_id"] = edges["to_id"].apply(
-                lambda value, idx=network_idx: node_id_map.get((idx, value), value)
-            )
-        remapped_edge_frames.append(edges)
-    edges = concat_dedup(remapped_edge_frames)
+    if crs is not None and missing:
+        warnings.warn(
+            f"merge_networks: assuming CRS {crs.name!r} for {', '.join(missing)}, "
+            "which have no CRS set."
+        )
+    return crs
 
-    return Network(nodes, edges)
+
+def _merge_stack(
+    frames: List[GeoDataFrame], kind: str, id_col: str, crs: Optional[pyproj.CRS]
+) -> Tuple[GeoDataFrame, npt.NDArray[np.int64], Optional[str]]:
+    """Check and concatenate the nodes (or edges) from each network.
+
+    Returns the concatenated frame with a new index, the index of the network
+    that each row came from, and the kind of ids found ("numeric", another
+    inferred type name, or None if there are no ids).
+    """
+    checked = []
+    network_idx_parts = []
+    geom_col = None
+    id_kind = None
+    for network_idx, frame in enumerate(frames):
+        if frame.empty:
+            continue
+        label = f"{kind} in network {network_idx}"
+        frame = frame.copy()
+        if geom_col is None:
+            geom_col = geometry_column_name(frame)
+        elif geometry_column_name(frame) != geom_col:
+            frame = frame.rename_geometry(geom_col)
+
+        invalid = frame.geometry.isna() | frame.geometry.is_empty
+        if invalid.any():
+            raise ValueError(
+                f"merge_networks: {label} have {int(invalid.sum())} null or "
+                "empty geometries."
+            )
+
+        if id_col in frame.columns:
+            ids = frame[id_col].dropna()
+            duplicated = ids[ids.duplicated()]
+            if len(duplicated):
+                examples = sorted({str(value) for value in duplicated})[:10]
+                raise ValueError(
+                    f"merge_networks: {label} have duplicated {id_col} values, "
+                    f"including {examples}. Use add_ids and add_topology to set "
+                    "unique ids before merging."
+                )
+            if len(ids):
+                frame_id_kind = pandas.api.types.infer_dtype(ids, skipna=True)
+                if frame_id_kind in ("integer", "floating", "mixed-integer-float"):
+                    frame_id_kind = "numeric"
+                if id_kind is None:
+                    id_kind = frame_id_kind
+                elif frame_id_kind != id_kind:
+                    raise ValueError(
+                        f"merge_networks: {label} have {id_col} values of type "
+                        f"{frame_id_kind}, but earlier networks have {id_kind}."
+                    )
+
+        if crs is not None and frame.crs is None:
+            frame = frame.set_crs(crs)
+        checked.append(frame)
+        network_idx_parts.append(np.full(len(frame), network_idx, dtype=np.int64))
+
+    if not checked:
+        return GeoDataFrame(geometry=[], crs=crs), np.array([], dtype=np.int64), None
+
+    stacked = pandas.concat(checked, axis=0, sort=False, ignore_index=True)
+    return stacked, np.concatenate(network_idx_parts), id_kind
+
+
+def _merge_unique_ids(
+    ids: "pandas.Series[Any]",
+    priority: npt.NDArray[Any],
+    reserved: "pandas.Series[Any]",
+    numeric: bool,
+) -> Tuple["pandas.Series[Any]", int]:
+    """Rename duplicated non-null ids, returning the ids and the number renamed.
+
+    `priority` gives positions in `ids`, in order of their claim to keep an id.
+    New ids avoid all values in `ids` and in `reserved`.
+    """
+    by_priority = ids.iloc[priority]
+    duplicated = by_priority.notna() & by_priority.duplicated(keep="first")
+    to_rename = by_priority.index[duplicated.to_numpy()]
+    if len(to_rename) == 0:
+        return ids, 0
+
+    ids = ids.copy()
+    new_ids: Any
+    if numeric:
+        start = int(np.floor(max(ids.max(), reserved.max()))) + 1
+        new_ids = np.arange(start, start + len(to_rename))
+    else:
+        used = set(ids.dropna()) | set(reserved.dropna())
+        next_suffix: Dict[Any, int] = {}
+        new_ids = []
+        for value in ids.loc[to_rename]:
+            suffix = next_suffix.get(value, 1)
+            while f"{value}_{suffix}" in used:
+                suffix += 1
+            next_suffix[value] = suffix + 1
+            used.add(f"{value}_{suffix}")
+            new_ids.append(f"{value}_{suffix}")
+    ids.loc[to_rename] = new_ids
+    return ids, len(to_rename)
+
+
+def _merge_remap(
+    values: "pandas.Series[Any]",
+    network_idx: npt.NDArray[np.int64],
+    lookup: pandas.MultiIndex,
+    lookup_ids: npt.NDArray[Any],
+) -> Tuple["pandas.Series[Any]", int]:
+    """Replace node ids with merged node ids, where (network, id) is in `lookup`.
+
+    Returns the values and the number which were null or not found.
+    """
+    found_at = np.full(len(values), -1)
+    present = values.notna().to_numpy()
+    if present.any() and len(lookup):
+        found_at[present] = lookup.get_indexer(
+            pandas.MultiIndex.from_arrays([network_idx[present], values[present]])
+        )
+    found = np.flatnonzero(found_at >= 0)
+    new_values = lookup_ids[found_at[found]]
+    changed = new_values != values.to_numpy(dtype=object)[found]
+    if changed.any():
+        # go via object dtype in case the new ids are of a different type
+        values = values.astype(object)
+        values.iloc[found[changed]] = new_values[changed]
+        values = values.infer_objects()
+    return values, len(values) - len(found)
+
+
+def _merge_components(
+    nodes: GeoDataFrame,
+    node_net: npt.NDArray[np.int64],
+    location_codes: npt.NDArray[Any],
+    first_pos: npt.NDArray[Any],
+    merged_nodes: GeoDataFrame,
+    edges: GeoDataFrame,
+    edge_net: npt.NDArray[np.int64],
+    component_col: str,
+) -> None:
+    """Update component labels on merged_nodes and edges in place.
+
+    Each (network, label) pair found on nodes is a group. Groups which have a
+    node at the same location are joined into one component.
+    """
+    if component_col not in nodes.columns:
+        if component_col in edges.columns:
+            raise ValueError(
+                f"merge_networks: edges have {component_col} but nodes do not, "
+                "so components cannot be updated. Label the nodes or drop the "
+                "column before merging."
+            )
+        return
+    for kind, frame in (("nodes", nodes), ("edges", edges)):
+        if component_col in frame.columns and frame[component_col].isna().any():
+            raise ValueError(
+                f"merge_networks: {component_col} is missing or null for some "
+                f"{kind}. Label every network or drop the column before merging."
+            )
+
+    pairs = pandas.DataFrame({"network": node_net, "label": nodes[component_col]})
+    group_codes = pairs.groupby(["network", "label"], sort=False).ngroup().to_numpy()
+    groups = pandas.MultiIndex.from_frame(pairs.drop_duplicates())
+
+    # Union-find over groups, joining each pair of groups which share a location
+    parent = list(range(len(groups)))
+
+    def find(group: int) -> int:
+        root = group
+        while parent[root] != root:
+            root = parent[root]
+        while parent[group] != root:
+            parent[group], group = root, parent[group]
+        return root
+
+    links = (
+        pandas.DataFrame({"location": location_codes, "group": group_codes})
+        .drop_duplicates()
+        .sort_values("location", kind="stable")
+    )
+    link_location = links.location.to_numpy()
+    link_group = links.group.to_numpy()
+    same_location = np.flatnonzero(link_location[1:] == link_location[:-1])
+    for left, right in zip(
+        link_group[same_location].tolist(), link_group[same_location + 1].tolist()
+    ):
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[max(left_root, right_root)] = min(left_root, right_root)
+    roots = np.array([find(group) for group in range(len(groups))])
+
+    # Number components from 1 by descending count of merged nodes. The root of
+    # a component is its earliest group, so ties keep the order of appearance.
+    merged_node_roots = roots[group_codes[first_pos]]
+    counts = pandas.Series(merged_node_roots).value_counts(sort=False)
+    ordered = counts.sort_index().sort_values(ascending=False, kind="stable")
+    new_labels = np.zeros(len(groups), dtype=np.int64)
+    new_labels[ordered.index.to_numpy()] = np.arange(1, len(ordered) + 1)
+
+    merged_nodes[component_col] = new_labels[merged_node_roots]
+    if component_col in edges.columns:
+        edge_groups = groups.get_indexer(
+            pandas.MultiIndex.from_arrays([edge_net, edges[component_col]])
+        )
+        if (edge_groups == -1).any():
+            raise ValueError(
+                f"merge_networks: {int((edge_groups == -1).sum())} edge(s) have a "
+                f"{component_col} which is not used by any node in the same network."
+            )
+        edges[component_col] = new_labels[roots[edge_groups]]
