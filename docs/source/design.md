@@ -1,0 +1,264 @@
+# Design for snkit 2.0
+
+This page records the decisions that guide snkit 2.0 and any questions that
+are still open. Each change towards 2.0 should be reviewed against it. When
+a decision changes, change this document in the same pull request.
+
+## Purpose
+
+snkit 2.0 should be a practical toolkit to clean and assemble spatial networks
+at continental and global scales.
+
+One example target is the Africa transport database, followed by larger Asian
+and global OpenStreetMap (OSM) networks. A run should work on a single
+workstation with 64 GB of memory and 32 cores, or on a Slurm cluster.
+
+The first process to support is road network preparation from OSM. Assembling
+several modes, such as linking stations, ports and airports to roads, comes
+second.
+
+## Prototyping
+
+A prototype on the `develop-reference` branch explored a compiled kernel,
+networks held in arrays, out-of-core execution and bindings for other languages.
+It stays as a reference and is not merged. Code from it should be reviewed
+against this page before it is reused.
+
+The geometry algorithms, the attribute reducers, the pinned benchmarks and
+most of the decisions below came out of the prototype. It also identified
+paths that 2.0 does not take:
+
+- Operation logic written in Python over calls to array functions. The
+  operations belong in the core.
+- A core that is a collection of array functions with no network type.
+- A second network class in Python beside `Network`.
+- Out-of-core execution orchestrated in Python.
+- A large set of generated cases with stored expected results. They tied the
+  tests to current behaviour and were costly to maintain.
+- A call-by-name layer written only for language bindings.
+- Bindings for other languages before the model is stable. JavaScript and R
+  bindings remain on the roadmap but low priority until after 2.0.
+
+## The network model
+
+The core is written in Rust and exchanges data as Arrow, with geometry as
+GeoArrow.
+
+A network is an immutable value that holds a table of nodes and a table of
+edges. Topology IDs are unsigned 64-bit integers that snkit assigns. IDs from
+the source data are kept as ordinary attributes.
+
+Holding two whole tables is where the design starts. It still has to be
+tested against memory limits and parallel processing, where Arrow streams or
+an out-of-core backend may serve better. See [open questions](#open-questions).
+
+### Loose and strict
+
+A network is in one of two states:
+
+- **Loose.** The tables are stored as given. Edges may lack IDs or endpoints,
+  nodes may be absent, and geometry may be of any type.
+- **Strict.** The invariants below hold.
+
+Creating a network only stores the data. Nothing is cleaned or changed. A
+network becomes strict through a build step constructor called by the user, and
+an operation that needs a strict network refuses a loose one with a message that
+names the constructor to call.
+
+A strict network satisfies these invariants:
+
+- Node IDs are unique, and edge IDs are unique.
+- Every edge names two existing nodes.
+- Each edge is a line that starts and ends exactly at the coordinates of its
+  nodes.
+- Coordinates are finite XY values.
+- Both tables share one coordinate reference system (CRS).
+
+A strict network is a faithful record of the topology the user has. It is not
+necessarily clean. Isolated nodes, parallel edges, self-loops, zero-length
+edges, distinct nodes at the same coordinates and lines that cross without a
+junction are all valid. Whether to fix any of these is the user's choice,
+made by calling an operation.
+
+### Three kinds of function
+
+| Kind | Takes | Returns |
+| --- | --- | --- |
+| Constructor | Loose tables | A strict network, or an error that lists what failed |
+| Matcher | A network and options | A typed table of candidates |
+| Edit | A network and a table of edits | A new network and its lineage |
+
+A matcher identifies candidates, such as pairs of nearby nodes. The caller
+can filter or change the table, or write one directly. An edit applies the
+rows it is given and does not repeat the search. The caller is responsible
+for deciding which edits to apply. snkit keeps no record of approvals or
+revisions.
+
+A convenience function that searches and applies in one call is a named
+sequence of these functions with documented defaults.
+
+### Lineage
+
+Every edit returns lineage. Each ID in the result maps to the input IDs it
+came from, or is marked as new. Each input ID is either mapped or marked as
+removed. Callers can compose the lineage of successive edits to trace a
+result back to its source.
+
+### Attributes
+
+When features merge, each attribute column follows a rule. The default keeps
+the first non-null value. Other rules include `min`, `max`, `sum`, `mean`,
+`list` and `set`.
+
+Nulls follow one rule for every reducer, in line with pandas and SQL
+aggregates: a null is skipped, and a group with no values gives null. Options
+can change this where a use needs it. The order of values in a `list` or
+`set` and the rounding of floating-point results may vary with the order of
+reduction.
+
+## Geometry and distance
+
+The CRS decides how distance is measured:
+
+- With a projected CRS, or none, distance is planar in the units of the
+  coordinates.
+- With a geographic CRS, distance is geodesic on a sphere, in metres.
+
+One metric applies throughout a network, to tolerances, search radii, lengths
+and measures along an edge. A measure that a matcher reports is therefore the
+measure that an edit uses. The spherical distance is within about 0.5% of the
+WGS 84 ellipsoid, which is ample for a tolerance. An ellipsoidal length can
+be added as a separate measure if a use needs it. The cost of geodesic
+distance is to be measured in the benchmarks.
+
+On a geographic CRS, the segment between two vertices is the straight line
+between them in longitude and latitude. Crossing tests, tests of whether a
+point is on a segment, and splitting therefore stay exact predicates on the
+coordinates.
+
+Edges that cross the antimeridian and data near the poles are handled robustly
+on the sphere or ellipsoid when in geographic coordinates, with correct nearest-
+and distance- measures. (In a projected CRS, we work on the projected plane.)
+
+A zero-length edge is valid. When an operation creates one junction at a
+point, a zero-length edge at that point attaches to the single node and
+becomes a self-loop.
+
+## Python interface
+
+`snkit.Network` and the `snkit.network` module are the only public interface.
+New operations are added there, beside the existing functions, so the
+interface evolves in one place.
+
+- `Network` builds the Rust network from Arrow tables when it is created.
+- `Network.nodes` and `Network.edges` return GeoDataFrames that are produced
+  on demand.
+- Assigning a whole table, as in `network.edges = frame`, rebuilds the
+  network.
+- Changing a frame returned by `nodes` or `edges` does not change the
+  network. This differs from snkit 1 and belongs in the migration notes.
+- Existing functions keep their names and results. They stay on their
+  GeoPandas implementation unless they are a bottleneck.
+- Where a new operation would share a name with an existing function but
+  behave differently, the existing function keeps the name. The new behaviour
+  arrives as a matcher and an edit under new names. Existing functions are
+  deprecated one at a time once a replacement exists.
+
+snkit begins at Arrow tables and GeoParquet files. Reading other formats,
+such as OSM PBF, is the caller's job. The benchmarks convert their pinned
+inputs with GDAL's Arrow interface and check that coordinates are not
+rounded.
+
+snkit 2.0 requires the compiled extension. It is distributed as wheels for
+Linux, macOS and Windows, and there is no pure-Python fallback. Python 3.10
+is the oldest supported version.
+
+## Execution
+
+Operations run in memory by default.
+
+The core runs in parallel on the CPUs the process is allowed to use, which
+respects a Slurm allocation. One setting lowers the number of threads. The
+result is the same at any thread count, apart from row order and the
+floating-point rounding noted above.
+
+Larger runs start from three explicit steps, with GeoParquet files between
+them:
+
+1. Partition the input.
+2. Run the ordinary in-memory operation on each partition, as threads on a
+   workstation or as an array job on Slurm.
+3. Stitch the partitions at their boundaries.
+
+snkit does not run a distributed scheduler. Further work on compute backends
+waits for motivating examples and measurements.
+
+## Testing
+
+Tests do not compare results with stored output from an earlier version.
+Correctness rests on:
+
+- **Invariants**, checked by property tests on generated networks:
+  - A strict network satisfies its invariants after every constructor and
+    edit.
+  - Lineage accounts for every input ID and every output ID.
+  - An edit applies exactly the rows it is given, and an empty table of edits
+    returns an equal network.
+  - The result is the same at any thread count.
+  - A partitioned and stitched run equals the in-memory run, apart from ID
+    labels and row order.
+- **Assertions written by hand** for worked examples.
+- **Independent checks of geometry** against Shapely and dense sampling.
+
+The documentation keeps a gallery of small illustrated cases, one figure for
+each. The documentation build runs each case and draws it. The gallery
+explains behaviour. Its figures and results are not committed and are not
+used as expected values in tests.
+
+## First pipeline: roads from OSM
+
+In OSM, ways connect only where they share a node. Two ways that cross
+without a shared node usually meet at a bridge or tunnel. The first pipeline
+therefore joins on exactly equal coordinates and does not search for
+geometric crossings:
+
+1. Construct a strict network from lines, joining ends that coincide exactly.
+2. Split edges at interior vertices that coincide exactly with a vertex of
+   another edge.
+3. Label connected components.
+4. Merge edges through nodes of degree two, reducing attributes.
+5. Optionally merge nodes within a tolerance, as a repair.
+
+Steps 1 to 3 need no tolerance. Crossing search, overlap matching,
+simplification and linking nodes to the nearest edge serve other sources and
+the multimodal pipeline, and follow later.
+
+## Order of work
+
+- Add the build for the compiled extension, the Rust network in its loose
+  and strict states, Arrow and GeoParquet input and output, the
+  `nodes` and `edges` accessors, and property tests of the strict
+  invariants. This step adds no operations.
+- Add the steps of the first pipeline, one pull request for each. Each
+  includes lineage, the invariant tests and a benchmark that reports
+  conversion time separately from operation time.
+- Run the pipeline in memory on one large country, then on all of Africa,
+  and record peak memory.
+- Design streams, out-of-core backends, partitioning and stitching, and
+  Slurm execution, using the results of the previous step.
+
+Until this is donw, `main` publishes only pre-releases of 2.0.
+
+The Rust crate is not published separately until the model is stable.
+
+## Open questions
+
+- Whether a network should hold whole Arrow tables, or whether Arrow streams
+  or an out-of-core backend should replace them when memory is limited.
+- Which compute backends to support, and the examples that motivate each.
+- If and how to partition a continental network and stitch the result, including
+  how lineage and IDs compose across partitions.
+- What geodesic distance costs compared with planar distance at scale.
+- How precisely to handle edges that cross the antimeridian and data near the poles.
+- Whether sharing unchanged buffers between successive network values is
+  worth its complexity, given that performance has priority.

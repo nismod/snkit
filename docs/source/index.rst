@@ -78,6 +78,7 @@ Contents
    :maxdepth: 2
 
    Getting Started <getting_started>
+   Design for 2.0 <design>
 
 .. toctree::
    :maxdepth: 3
