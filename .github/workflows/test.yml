@@ -32,6 +32,9 @@ jobs:
       - name: Check formatting with ruff
         run: ruff format --check
 
+      - name: Test the Rust core
+        run: cargo test --manifest-path core/Cargo.toml
+
       - name: Test with pytest
         run: |
           pytest --cov=snkit --cov-report=term-missing tests
