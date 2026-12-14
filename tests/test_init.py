@@ -1,11 +1,10 @@
 """Test core objects/concepts"""
 
-from geopandas import GeoDataFrame
-
 import pandas as pd
+from geopandas import GeoDataFrame
 from pandas.testing import assert_frame_equal
-from pytest import fixture, mark
-from shapely.geometry import Point, LineString, MultiPoint, MultiLineString
+from pytest import fixture, mark, raises, warns
+from shapely.geometry import LineString, MultiLineString, MultiPoint, Point
 
 try:
     import networkx as nx
@@ -806,6 +805,19 @@ def test_drop_duplicate_geometries():
     assert (deduped.index == pd.Index([2, 5, 7, 13])).all()
 
 
+def test_drop_duplicate_geometries_subset_and_keep():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    gdf = GeoDataFrame(data={"kind": ["x", "y", "x", "x"]}, geometry=[a, a, a, b])
+    # rows are duplicates only if both geometry and the subset columns match
+    deduped = snkit.network.drop_duplicate_geometries(gdf, subset=["kind"])
+    assert list(deduped.index) == [0, 1, 3]
+    deduped_last = snkit.network.drop_duplicate_geometries(gdf, keep="last", subset=["kind"])
+    assert list(deduped_last.index) == [1, 2, 3]
+    concat = snkit.network.concat_dedup([gdf], subset=["kind"])
+    assert list(concat.kind) == ["x", "y", "x"]
+
+
 @mark.skipif(not USE_NX, reason="networkx not available")
 def test_to_networkx(connected):
     """Test conversion to networkx"""
@@ -824,6 +836,444 @@ def test_to_networkx(connected):
 def test_add_component_ids(two_components):
     labelled = snkit.network.add_component_ids(two_components)
     assert all(labelled.edges.component_id == pd.Series([2, 1, 1]))
+
+
+def test_merge_zero_networks():
+    merged = snkit.network.merge_networks([])
+    assert merged.nodes.empty
+    assert merged.edges.empty
+
+
+def test_merge_one_network(split):
+    merged = snkit.network.merge_networks([split])
+    assert_frame_equal(merged.nodes, split.nodes)
+    assert_frame_equal(merged.edges, split.edges)
+    assert merged is not split
+    assert merged.nodes is not split.nodes
+    assert merged.edges is not split.edges
+
+
+def test_merge_networks(split):
+    split_abc = snkit.Network(split.nodes[:3], split.edges[:2])
+    split_cd = snkit.Network(split.nodes[2:], split.edges[2:])
+    merged = snkit.network.merge_networks([split_abc, split_cd])
+    assert_frame_equal(merged.nodes, split.nodes)
+    assert_frame_equal(merged.edges, split.edges)
+
+
+def test_merge_networks_remaps_topology_and_renames_conflicting_ids():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    left_nodes = GeoDataFrame(data={"id": ["node_0", "node_1"]}, geometry=[a, c])
+    left_edges = GeoDataFrame(
+        data={"id": ["edge_0"], "from_id": ["node_0"], "to_id": ["node_1"]},
+        geometry=[LineString([a, c])],
+    )
+
+    right_nodes = GeoDataFrame(data={"id": ["node_0", "node_1"]}, geometry=[c, b])
+    right_edges = GeoDataFrame(
+        data={"id": ["edge_1"], "from_id": ["node_0"], "to_id": ["node_1"]},
+        geometry=[LineString([c, b])],
+    )
+
+    merged = snkit.network.merge_networks(
+        [snkit.Network(left_nodes, left_edges), snkit.Network(right_nodes, right_edges)]
+    )
+
+    assert list(merged.nodes.geometry) == [a, c, b]
+    assert list(merged.nodes.id) == ["node_0", "node_1", "node_1_1"]
+    assert list(merged.edges.from_id) == ["node_0", "node_1"]
+    assert list(merged.edges.to_id) == ["node_1", "node_1_1"]
+
+
+def test_merge_networks_renames_conflicting_edge_ids():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+    d = Point((0, 3))
+
+    left_nodes = GeoDataFrame(data={"id": ["n0", "n1"]}, geometry=[a, c])
+    left_edges = GeoDataFrame(
+        data={"id": ["edge_0"], "from_id": ["n0"], "to_id": ["n1"]},
+        geometry=[LineString([a, c])],
+    )
+
+    right_nodes = GeoDataFrame(data={"id": ["n2", "n3"]}, geometry=[b, d])
+    right_edges = GeoDataFrame(
+        data={"id": ["edge_0"], "from_id": ["n2"], "to_id": ["n3"]},
+        geometry=[LineString([b, d])],
+    )
+
+    merged = snkit.network.merge_networks(
+        [snkit.Network(left_nodes, left_edges), snkit.Network(right_nodes, right_edges)]
+    )
+
+    assert len(merged.edges) == 2
+    assert len(set(merged.edges.id)) == 2, "edge ids should be unique after merge"
+    assert list(merged.edges.id) == ["edge_0", "edge_0_1"]
+
+
+def test_merge_networks_preserves_non_identifier_column_names():
+    a = Point((0, 0))
+    b = Point((0, 2))
+
+    left_nodes = GeoDataFrame(data={"id": ["n0"], "pop 2020": [100]}, geometry=[a])
+    right_nodes = GeoDataFrame(data={"id": ["n1"]}, geometry=[b])
+
+    merged = snkit.network.merge_networks([snkit.Network(left_nodes), snkit.Network(right_nodes)])
+
+    assert "pop 2020" in merged.nodes.columns
+    values = list(merged.nodes["pop 2020"])
+    assert values[0] == 100
+    assert pd.isna(values[1])
+
+
+def test_merge_networks_handles_mismatched_geometry_column_names():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    left_nodes = GeoDataFrame(data={"id": ["n0", "n1"]}, geometry=[a, c]).rename_geometry("geom")
+    right_nodes = GeoDataFrame(data={"id": ["n2", "n3"]}, geometry=[c, b])
+
+    merged = snkit.network.merge_networks([snkit.Network(left_nodes), snkit.Network(right_nodes)])
+
+    # 3 distinct locations (a, c, b) should survive -- c is shared, not a
+    # 4th node lost because left/right use differently-named geometry columns
+    assert len(merged.nodes) == 3
+    assert set(merged.nodes.geometry) == {a, b, c}
+
+
+def test_merge_networks_id_col_parameter():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    left_nodes = GeoDataFrame(data={"asset_id": ["n0", "n1"]}, geometry=[a, c])
+    right_nodes = GeoDataFrame(data={"asset_id": ["n0", "n1"]}, geometry=[c, b])
+
+    merged = snkit.network.merge_networks([snkit.Network(left_nodes), snkit.Network(right_nodes)], id_col="asset_id")
+
+    assert "id" not in merged.nodes.columns
+    assert list(merged.nodes.asset_id) == ["n0", "n1", "n1_1"]
+
+
+def test_merge_networks_joins_components():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    left_nodes = GeoDataFrame(data={"component_id": [10, 10]}, geometry=[a, c])
+    left_edges = GeoDataFrame(data={"component_id": [10]}, geometry=[LineString([a, c])])
+    right_nodes = GeoDataFrame(data={"component_id": [20, 20]}, geometry=[c, b])
+    right_edges = GeoDataFrame(data={"component_id": [20]}, geometry=[LineString([c, b])])
+
+    merged = snkit.network.merge_networks(
+        [snkit.Network(left_nodes, left_edges), snkit.Network(right_nodes, right_edges)]
+    )
+
+    # the parts are joined at c, so they are now one component
+    assert list(merged.nodes.component_id) == [1, 1, 1]
+    assert list(merged.edges.component_id) == [1, 1]
+
+
+def test_merge_networks_numbers_components_by_size():
+    # left has two components: a small one (label 1) and a single node (label
+    # 2). right has one component, also labelled 1, which joins left's single
+    # node at p and has more nodes than left's other component.
+    points = [Point((x, 0)) for x in range(6)]
+    p = Point((9, 9))
+    left_nodes = GeoDataFrame(data={"comp": [1, 1, 2]}, geometry=[points[0], points[1], p])
+    left_edges = GeoDataFrame(data={"comp": [1]}, geometry=[LineString([points[0], points[1]])])
+    right_nodes = GeoDataFrame(data={"comp": [1, 1, 1]}, geometry=[p, points[4], points[5]])
+    right_edges = GeoDataFrame(
+        data={"comp": [1, 1]},
+        geometry=[LineString([p, points[4]]), LineString([points[4], points[5]])],
+    )
+
+    merged = snkit.network.merge_networks(
+        [snkit.Network(left_nodes, left_edges), snkit.Network(right_nodes, right_edges)],
+        component_col="comp",
+    )
+
+    assert list(merged.nodes.comp) == [2, 2, 1, 1, 1]
+    assert list(merged.edges.comp) == [2, 1, 1]
+
+
+def test_merge_networks_rejects_partial_component_labels():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    labelled = GeoDataFrame(data={"component_id": [1]}, geometry=[a])
+    unlabelled = GeoDataFrame(geometry=[b])
+    with raises(ValueError, match="component_id"):
+        snkit.network.merge_networks([snkit.Network(labelled), snkit.Network(unlabelled)])
+
+    # nodes are labelled everywhere, but only one network's edges are
+    labelled_b = GeoDataFrame(data={"component_id": [1]}, geometry=[b])
+    edges = GeoDataFrame(data={"component_id": [1]}, geometry=[LineString([a, b])])
+    other_edges = GeoDataFrame(geometry=[LineString([b, a])])
+    with raises(ValueError, match="component_id"):
+        snkit.network.merge_networks([snkit.Network(labelled, edges), snkit.Network(labelled_b, other_edges)])
+
+
+def test_merge_networks_rejects_duplicate_ids_within_one_network():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    duplicated_nodes = GeoDataFrame(data={"id": ["n0", "n0"]}, geometry=[a, c])
+    other_nodes = GeoDataFrame(data={"id": ["n2"]}, geometry=[b])
+    with raises(ValueError, match="nodes in network 0 have duplicated id.*n0"):
+        snkit.network.merge_networks([snkit.Network(duplicated_nodes), snkit.Network(other_nodes)])
+
+    nodes = GeoDataFrame(data={"id": ["n0", "n1"]}, geometry=[a, c])
+    duplicated_edges = GeoDataFrame(data={"id": ["e0", "e0"]}, geometry=[LineString([a, c]), LineString([c, a])])
+    with raises(ValueError, match="edges in network 1 have duplicated id"):
+        snkit.network.merge_networks([snkit.Network(other_nodes), snkit.Network(nodes, duplicated_edges)])
+
+    # a single network is checked in the same way
+    with raises(ValueError, match="duplicated"):
+        snkit.network.merge_networks([snkit.Network(duplicated_nodes)])
+
+
+def test_merge_networks_keeps_null_ids():
+    a = Point((0, 0))
+    b = Point((0, 2))
+
+    left_nodes = GeoDataFrame(data={"id": ["n0"]}, geometry=[a])
+    right_nodes = GeoDataFrame(geometry=[b])  # no id column at all
+
+    with warns(UserWarning, match="1 node.* null id"):
+        merged = snkit.network.merge_networks([snkit.Network(left_nodes), snkit.Network(right_nodes)])
+
+    assert merged.nodes.id[0] == "n0"
+    assert pd.isna(merged.nodes.id[1])
+
+
+def test_merge_networks_null_id_does_not_take_real_id():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+    d = Point((0, 3))
+
+    # the first node has no id, and must not be given 0 ahead of the real 0
+    nodes = GeoDataFrame(data={"id": [None, 0, 1]}, geometry=[a, c, b])
+    nodes["id"] = nodes["id"].astype(float)
+    edges = GeoDataFrame(
+        data={"id": [5], "from_id": [0.0], "to_id": [1.0]},
+        geometry=[LineString([c, b])],
+    )
+    other = GeoDataFrame(data={"id": [9.0]}, geometry=[d])
+
+    with warns(UserWarning, match="null id"):
+        merged = snkit.network.merge_networks([snkit.Network(nodes, edges), snkit.Network(other)])
+
+    assert pd.isna(merged.nodes.id[0])
+    assert list(merged.nodes.id[1:]) == [0, 1, 9]
+    assert list(merged.edges.from_id) == [0]
+    assert list(merged.edges.to_id) == [1]
+
+
+def test_merge_networks_prefers_real_id_at_shared_location():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    # the first network has no ids, the second has ids and topology
+    left = snkit.Network(
+        GeoDataFrame(data={"name": ["A", "C"]}, geometry=[a, c]),
+        GeoDataFrame(geometry=[LineString([a, c])]),
+    )
+    right = snkit.Network(
+        GeoDataFrame(data={"id": ["n0", "n1"], "name": ["c", "b"]}, geometry=[c, b]),
+        GeoDataFrame(
+            data={"id": ["e0"], "from_id": ["n0"], "to_id": ["n1"]},
+            geometry=[LineString([c, b])],
+        ),
+    )
+
+    with warns(UserWarning):
+        merged = snkit.network.merge_networks([left, right])
+
+    assert pd.isna(merged.nodes.id[0])
+    assert list(merged.nodes.id[1:]) == ["n0", "n1"]
+    # other columns come from the earliest network's row
+    assert list(merged.nodes.name) == ["A", "C", "b"]
+    assert merged.edges.from_id[1] == "n0"
+    assert merged.edges.to_id[1] == "n1"
+
+
+def test_merge_networks_uses_earliest_id_at_shared_location():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    left = snkit.Network(GeoDataFrame(data={"id": ["x0", "x1"]}, geometry=[a, c]))
+    right = snkit.Network(
+        GeoDataFrame(data={"id": ["y0", "y1"]}, geometry=[c, b]),
+        GeoDataFrame(
+            data={"id": ["e0"], "from_id": ["y0"], "to_id": ["y1"]},
+            geometry=[LineString([c, b])],
+        ),
+    )
+
+    merged = snkit.network.merge_networks([left, right])
+
+    assert list(merged.nodes.id) == ["x0", "x1", "y1"]
+    assert list(merged.edges.from_id) == ["x1"]
+    assert list(merged.edges.to_id) == ["y1"]
+
+
+def test_merge_networks_renames_numeric_ids_keeping_dtype():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    left = snkit.Network(
+        GeoDataFrame(data={"id": [0, 1]}, geometry=[a, c]),
+        GeoDataFrame(
+            data={"id": [0], "from_id": [0], "to_id": [1]},
+            geometry=[LineString([a, c])],
+        ),
+    )
+    right = snkit.Network(
+        GeoDataFrame(data={"id": [0, 1]}, geometry=[c, b]),
+        GeoDataFrame(
+            data={"id": [0], "from_id": [0], "to_id": [1]},
+            geometry=[LineString([c, b])],
+        ),
+    )
+
+    with warns(UserWarning, match="renamed 2 id"):
+        merged = snkit.network.merge_networks([left, right])
+
+    assert list(merged.nodes.id) == [0, 1, 2]
+    assert list(merged.edges.id) == [0, 1]
+    assert list(merged.edges.from_id) == [0, 1]
+    assert list(merged.edges.to_id) == [1, 2]
+    for ids in (merged.nodes.id, merged.edges.id, merged.edges.from_id):
+        assert pd.api.types.is_integer_dtype(ids)
+
+
+def test_merge_networks_rejects_mixed_id_types():
+    left = GeoDataFrame(data={"id": [0]}, geometry=[Point((0, 0))])
+    right = GeoDataFrame(data={"id": ["n0"]}, geometry=[Point((0, 1))])
+    with raises(ValueError, match="type"):
+        snkit.network.merge_networks([snkit.Network(left), snkit.Network(right)])
+
+
+def test_merge_networks_rejects_null_or_empty_geometry():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    nodes = GeoDataFrame(data={"id": ["n0"]}, geometry=[a])
+    for invalid in (None, Point()):
+        invalid_nodes = GeoDataFrame(data={"id": ["n1", "n2"]}, geometry=[b, invalid])
+        with raises(ValueError, match="nodes in network 1 have 1 null or empty"):
+            snkit.network.merge_networks([snkit.Network(nodes), snkit.Network(invalid_nodes)])
+    invalid_edges = GeoDataFrame(geometry=[LineString([a, b]), None])
+    with raises(ValueError, match="edges in network 0 have 1 null or empty"):
+        snkit.network.merge_networks([snkit.Network(nodes, invalid_edges)])
+
+
+def test_merge_networks_drops_edges_repeated_in_later_networks():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+    d = Point((0, 3))
+    ac = LineString([a, c])
+    ca = LineString([c, a])
+    cb = LineString([c, b])
+    bd = LineString([b, d])
+
+    # parallel edges (ac twice) and a reversed edge within one network are kept
+    first = snkit.Network(
+        GeoDataFrame(data={"id": ["n0", "n1"]}, geometry=[a, c]),
+        GeoDataFrame(data={"id": ["e0", "e1", "e2"]}, geometry=[ac, ac, ca]),
+    )
+    # ac is in an earlier network, so e0 here is dropped
+    second = snkit.Network(
+        GeoDataFrame(data={"id": ["n1", "n2"]}, geometry=[c, b]),
+        GeoDataFrame(data={"id": ["e0", "e3"]}, geometry=[ac, cb]),
+    )
+    # the dropped edge does not reserve an id, so e0_1 is not renamed
+    third = snkit.Network(
+        GeoDataFrame(data={"id": ["n2", "n3"]}, geometry=[b, d]),
+        GeoDataFrame(data={"id": ["e0_1"]}, geometry=[bd]),
+    )
+
+    merged = snkit.network.merge_networks([first, second, third])
+
+    assert list(merged.edges.id) == ["e0", "e1", "e2", "e3", "e0_1"]
+    assert list(merged.edges.geometry) == [ac, ac, ca, cb, bd]
+    assert list(merged.nodes.id) == ["n0", "n1", "n2", "n3"]
+
+
+def test_merge_networks_collapses_nodes_at_one_location_in_one_network():
+    a = Point((0, 0))
+    b = Point((0, 2))
+
+    nodes = GeoDataFrame(data={"id": ["n0", "n1", "n2"]}, geometry=[a, a, b])
+    edges = GeoDataFrame(
+        data={"id": ["e0"], "from_id": ["n1"], "to_id": ["n2"]},
+        geometry=[LineString([a, b])],
+    )
+
+    with warns(UserWarning, match="dropped 1 node"):
+        merged = snkit.network.merge_networks([snkit.Network(nodes, edges)])
+
+    assert list(merged.nodes.id) == ["n0", "n2"]
+    assert list(merged.edges.from_id) == ["n0"]
+    assert list(merged.edges.to_id) == ["n2"]
+
+
+def test_merge_networks_leaves_unmatched_endpoints():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    left = snkit.Network(GeoDataFrame(data={"id": ["n0", "n1"]}, geometry=[a, c]))
+    right = snkit.Network(
+        GeoDataFrame(data={"id": ["n0", "n1"]}, geometry=[c, b]),
+        GeoDataFrame(
+            data={"id": ["e0", "e1"], "from_id": ["n0", None], "to_id": ["n1", "zz"]},
+            geometry=[LineString([c, b]), LineString([b, c])],
+        ),
+    )
+
+    with warns(UserWarning, match="left 2 from_id or to_id"):
+        merged = snkit.network.merge_networks([left, right])
+
+    assert merged.edges.from_id[0] == "n1"
+    assert pd.isna(merged.edges.from_id[1])
+    assert list(merged.edges.to_id) == ["n1_1", "zz"]
+
+
+def test_merge_networks_crs():
+    a = Point((0, 0))
+    b = Point((0, 2))
+    c = Point((0, 1))
+
+    # the first network has no edges, the merged edges still have the CRS
+    left = snkit.Network(GeoDataFrame(geometry=[a, c], crs="EPSG:4326"))
+    right = snkit.Network(
+        GeoDataFrame(geometry=[c, b], crs="EPSG:4326"),
+        GeoDataFrame(geometry=[LineString([c, b])], crs="EPSG:4326"),
+    )
+    merged = snkit.network.merge_networks([left, right])
+    assert merged.nodes.crs == "EPSG:4326"
+    assert merged.edges.crs == "EPSG:4326"
+
+    no_crs = snkit.Network(GeoDataFrame(geometry=[c, b]))
+    with warns(UserWarning, match="nodes in network 1, which have no CRS"):
+        merged = snkit.network.merge_networks([left, no_crs])
+    assert merged.nodes.crs == "EPSG:4326"
+    assert len(merged.nodes) == 3
+
+    other_crs = snkit.Network(GeoDataFrame(geometry=[c, b], crs="EPSG:3857"))
+    with raises(ValueError, match="nodes in network 1 have CRS"):
+        snkit.network.merge_networks([left, other_crs])
 
 
 def test_matching_gdf_from_geoms(edge_only):

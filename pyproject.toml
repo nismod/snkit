@@ -53,6 +53,10 @@ omit = ["src/snkit/_version.py"]
 src = ["src"]
 line-length = 120
 
+[tool.ruff.lint]
+# pycodestyle and pyflakes, pinned so results do not change with ruff releases
+select = ["E", "F", "W"]
+
 [tool.mypy]
 exclude = ['venv', '.venv', 'build', 'docs', 'tests']
 

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from functools import partial
 import logging
 import multiprocessing
 import os
-from typing import Any, Callable, List, Optional, Set, Tuple, Union
 import warnings
+from functools import partial
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import geopandas
 import numpy as np
@@ -30,19 +30,19 @@ try:
 except ImportError:
     USE_IGRAPH = False
 
+from collections import Counter
+
 from geopandas import GeoDataFrame
 from shapely import Geometry
 from shapely.geometry import (
     GeometryCollection,
     LineString,
-    mapping,
     MultiPoint,
     Point,
+    mapping,
     shape,
 )
-from shapely.ops import split, linemerge, unary_union
-
-from collections import Counter
+from shapely.ops import linemerge, split, unary_union
 
 # optional progress bars
 if "SNKIT_PROGRESS" in os.environ and os.environ["SNKIT_PROGRESS"] in ("1", "TRUE"):
@@ -67,9 +67,7 @@ if "SNKIT_PROCESSES" in os.environ:
         cpus = 1
     PARALLEL_PROCESS_COUNT: int = min([cpus, requested_processes])
 
-    logging.info(
-        f"SNKIT_PROCESSES={processes_env_var}, using {PARALLEL_PROCESS_COUNT} processes"
-    )
+    logging.info(f"SNKIT_PROCESSES={processes_env_var}, using {PARALLEL_PROCESS_COUNT} processes")
 else:
     PARALLEL_PROCESS_COUNT = 0
 
@@ -81,19 +79,17 @@ class Network:
 
     Parameters
     ----------
-    nodes : geopandas.geodataframe.GeoDataFrame, optional
-    edges : geopandas.geodataframe.GeoDataFrame, optional
+    nodes : geopandas.GeoDataFrame, optional
+    edges : geopandas.GeoDataFrame, optional
 
     Attributes
     ----------
-    nodes : geopandas.geodataframe.GeoDataFrame
-    edges : geopandas.geodataframe.GeoDataFrame
+    nodes : geopandas.GeoDataFrame
+    edges : geopandas.GeoDataFrame
 
     """
 
-    def __init__(
-        self, nodes: Optional[GeoDataFrame] = None, edges: Optional[GeoDataFrame] = None
-    ):
+    def __init__(self, nodes: Optional[GeoDataFrame] = None, edges: Optional[GeoDataFrame] = None):
         """ """
         if nodes is None:
             nodes = GeoDataFrame(geometry=[])
@@ -102,6 +98,10 @@ class Network:
         if edges is None:
             edges = GeoDataFrame(geometry=[])
         self.edges = edges
+
+    def copy(self) -> Network:
+        """Return a Network with copies of the nodes and edges GeoDataFrames"""
+        return Network(self.nodes.copy(), self.edges.copy())
 
     def set_crs(
         self,
@@ -128,9 +128,7 @@ class Network:
         self.edges.set_crs(crs, epsg, inplace, allow_override)
         self.nodes.set_crs(crs, epsg, inplace, allow_override)
 
-    def to_crs(
-        self, crs: Optional[pyproj.CRS] = None, epsg: Optional[int] = None
-    ) -> None:
+    def to_crs(self, crs: Optional[pyproj.CRS] = None, epsg: Optional[int] = None) -> None:
         """Transform network nodes and edges geometries to a new coordinate
         reference system (CRS).
 
@@ -218,8 +216,8 @@ def add_ids(
     if not edges.empty:
         edges = edges.reset_index(drop=True)
 
-    nodes[id_col] = ["{}_{}".format(node_prefix, i) for i in range(len(nodes))]
-    edges[id_col] = ["{}_{}".format(edge_prefix, i) for i in range(len(edges))]
+    nodes[id_col] = [f"{node_prefix}_{i}" for i in range(len(nodes))]
+    edges[id_col] = [f"{edge_prefix}_{i}" for i in range(len(edges))]
 
     return Network(nodes=nodes, edges=edges)
 
@@ -229,9 +227,7 @@ def add_topology(network: Network, id_col: str = "id") -> Network:
     from_ids = []
     to_ids = []
 
-    for edge in tqdm(
-        network.edges.itertuples(), desc="topology", total=len(network.edges)
-    ):
+    for edge in tqdm(network.edges.itertuples(), desc="topology", total=len(network.edges)):
         start, end = line_endpoints(edge.geometry)
 
         start_node = nearest_node(start, network.nodes)
@@ -250,9 +246,7 @@ def add_topology(network: Network, id_col: str = "id") -> Network:
 def get_endpoints(network: Network) -> GeoDataFrame:
     """Get nodes for each edge endpoint"""
     endpoints = []
-    for edge in tqdm(
-        network.edges.itertuples(), desc="endpoints", total=len(network.edges)
-    ):
+    for edge in tqdm(network.edges.itertuples(), desc="endpoints", total=len(network.edges)):
         if edge.geometry is None:
             continue
         if edge.geometry.geom_type == "MultiLineString":
@@ -308,9 +302,7 @@ def split_multilinestrings(network: Network, merge_parts: bool = False) -> Netwo
 
     geo_types = set(split_edges.geom_type)
     if geo_types != {"LineString"}:
-        raise ValueError(
-            f"exploded edges are of type(s) {geo_types} but should only be LineString"
-        )
+        raise ValueError(f"exploded edges are of type(s) {geo_types} but should only be LineString")
 
     return Network(nodes=network.nodes, edges=split_edges)
 
@@ -361,9 +353,7 @@ def snap_nodes(network: Network, threshold: Optional[Number] = None) -> Network:
     return Network(nodes=nodes, edges=network.edges)
 
 
-def _split_edges_at_nodes(
-    edges: GeoDataFrame, nodes: GeoDataFrame, tolerance: float
-) -> List["pandas.Series[Any]"]:
+def _split_edges_at_nodes(edges: GeoDataFrame, nodes: GeoDataFrame, tolerance: float) -> List[pandas.Series[Any]]:
     """Split edges at nodes for a network chunk"""
     split_edges = []
 
@@ -378,9 +368,7 @@ def _split_edges_at_nodes(
     return split_edges
 
 
-def split_edges_at_nodes(
-    network: Network, tolerance: Number = 1e-9, chunk_size: Optional[int] = None
-) -> Network:
+def split_edges_at_nodes(network: Network, tolerance: Number = 1e-9, chunk_size: Optional[int] = None) -> Network:
     """
     Split network edges where they intersect node geometries.
 
@@ -396,16 +384,13 @@ def split_edges_at_nodes(
     Returns:
         Network with edges split at nodes (within proximity tolerance).
     """
-    split_edges: List["pandas.Series[Any]"] = []
+    split_edges: List[pandas.Series[Any]] = []
 
     n = len(network.edges)
     if PARALLEL_PROCESS_COUNT > 1:
         if chunk_size is None:
             chunk_size = max([1, int(n / PARALLEL_PROCESS_COUNT)])
-        args = [
-            (network.edges.iloc[i : i + chunk_size, :], network.nodes, tolerance)
-            for i in range(0, n, chunk_size)
-        ]
+        args = [(network.edges.iloc[i : i + chunk_size, :], network.nodes, tolerance) for i in range(0, n, chunk_size)]
         with multiprocessing.Pool(PARALLEL_PROCESS_COUNT) as pool:
             results = pool.starmap(_split_edges_at_nodes, args)
 
@@ -426,15 +411,11 @@ def split_edges_at_nodes(
     return Network(nodes=network.nodes, edges=edges)
 
 
-def split_edges_at_intersections(
-    network: Network, tolerance: Optional[Number] = 1e-9
-) -> Network:
+def split_edges_at_intersections(network: Network, tolerance: Optional[Number] = 1e-9) -> Network:
     """Split network edges where they intersect line geometries"""
     split_edges = []
     split_points = []
-    for edge in tqdm(
-        network.edges.itertuples(index=False), desc="split", total=len(network.edges)
-    ):
+    for edge in tqdm(network.edges.itertuples(index=False), desc="split", total=len(network.edges)):
         # note: the symmetry of intersection is not exploited here.
         # (If A intersects B, then B intersects A)
         # since edges are not modified within the loop, this has just
@@ -477,9 +458,7 @@ def link_nodes_to_edges_within(
     """Link nodes to all edges within some distance"""
     new_node_geoms = []
     new_edge_geoms = []
-    for node in tqdm(
-        network.nodes.itertuples(index=False), desc="link", total=len(network.nodes)
-    ):
+    for node in tqdm(network.nodes.itertuples(index=False), desc="link", total=len(network.nodes)):
         # for each node, find edges within
         edges = edges_within(node.geometry, network.edges, distance)
         for edge in edges.itertuples():
@@ -511,9 +490,7 @@ def link_nodes_to_nearest_edge(
     """Link nodes to all edges within some distance"""
     new_node_geoms = []
     new_edge_geoms = []
-    for node in tqdm(
-        network.nodes.itertuples(index=False), desc="link", total=len(network.nodes)
-    ):
+    for node in tqdm(network.nodes.itertuples(index=False), desc="link", total=len(network.nodes)):
         # for each node, find edges within
         edge = nearest_edge(node.geometry, network.edges)
         if condition is not None and not condition(node, edge):
@@ -541,9 +518,7 @@ def link_nodes_to_nearest_edge(
     return split
 
 
-def merge_edges(
-    network: Network, id_col: Optional[str] = "id", by: Optional[List[str]] = None
-) -> Network:
+def merge_edges(network: Network, id_col: Optional[str] = "id", by: Optional[List[str]] = None) -> Network:
     """Merge edges that share a node with a connectivity degree of 2
 
     Parameters
@@ -555,9 +530,7 @@ def merge_edges(
       edges have different values.
     """
     if "degree" not in network.nodes.columns:
-        network.nodes["degree"] = network.nodes[id_col].apply(
-            lambda x: node_connectivity_degree(x, network)
-        )
+        network.nodes["degree"] = network.nodes[id_col].apply(lambda x: node_connectivity_degree(x, network))
 
     degree2 = list(network.nodes[id_col].loc[network.nodes.degree == 2])
     d2_set = set(degree2)
@@ -574,10 +547,7 @@ def merge_edges(
             matches = set(
                 np.unique(
                     network.edges[["from_id", "to_id"]]
-                    .loc[
-                        (network.edges.from_id == popped_cand)
-                        | (network.edges.to_id == popped_cand)
-                    ]
+                    .loc[(network.edges.from_id == popped_cand) | (network.edges.to_id == popped_cand)]
                     .values
                 )
             )
@@ -592,10 +562,7 @@ def merge_edges(
                     node_path.add(match)
         if len(node_path) > 2:
             edge_paths.append(
-                network.edges.loc[
-                    (network.edges.from_id.isin(node_path))
-                    & (network.edges.to_id.isin(node_path))
-                ]
+                network.edges.loc[(network.edges.from_id.isin(node_path)) & (network.edges.to_id.isin(node_path))]
             )
 
     concat_edge_paths = []
@@ -635,9 +602,7 @@ def merge_edges(
     edges_new = network.edges.copy()
     edges_new = edges_new.loc[~(edges_new.id.isin(list(unique_edge_ids)))]
     edges_new.geometry = edges_new.geometry.apply(merge_multilinestring)
-    edges = pandas.concat(
-        [edges_new, pandas.concat(concat_edge_paths).reset_index()], sort=False
-    )
+    edges = pandas.concat([edges_new, pandas.concat(concat_edge_paths).reset_index()], sort=False)
 
     nodes = network.nodes.set_index(id_col).loc[list(new_node_ids)].copy().reset_index()
 
@@ -671,30 +636,34 @@ def geoms_to_array(
     return geom_arr
 
 
-def concat_dedup(dfs: List[pandas.DataFrame]) -> GeoDataFrame:
+def concat_dedup(
+    dfs: List[pandas.DataFrame],
+    keep: Optional[str] = "first",
+    subset: Optional[list[str]] = None,
+) -> GeoDataFrame:
     """Concatenate a list of GeoDataFrames, dropping duplicate geometries
     - note: repeatedly drops indexes for deduplication to work
     """
     cat = pandas.concat(dfs, axis=0, sort=False)
     cat.reset_index(drop=True, inplace=True)
-    cat_dedup = drop_duplicate_geometries(cat)
+    cat_dedup = drop_duplicate_geometries(cat, keep=keep, subset=subset)
     cat_dedup.reset_index(drop=True, inplace=True)
     return cat_dedup
 
 
 def node_connectivity_degree(node: str, network: Network) -> int:
-    return len(
-        network.edges[(network.edges.from_id == node) | (network.edges.to_id == node)]
-    )
+    return len(network.edges[(network.edges.from_id == node) | (network.edges.to_id == node)])
 
 
 def drop_duplicate_geometries(
-    gdf: GeoDataFrame, keep: Optional[str] = "first"
+    gdf: GeoDataFrame, keep: Optional[str] = "first", subset: Optional[list[str]] = None
 ) -> GeoDataFrame:
     """Drop duplicate geometries from a dataframe"""
-    # as of geopandas ~0.6 this should work without explicit conversion to wkb
-    # discussed in https://github.com/geopandas/geopandas/issues/521
-    return gdf.drop_duplicates([gdf.geometry.name])
+    if subset is None:
+        subset = [gdf.geometry.name]
+    else:
+        subset = list(set(subset) | {gdf.geometry.name})
+    return gdf.drop_duplicates(subset=subset, keep=keep)
 
 
 def nearest_point_on_edges(point: Point, edges: GeoDataFrame) -> Point:
@@ -704,21 +673,21 @@ def nearest_point_on_edges(point: Point, edges: GeoDataFrame) -> Point:
     return snap
 
 
-def nearest_node(point: Point, nodes: GeoDataFrame) -> "pandas.Series[Any]":
+def nearest_node(point: Point, nodes: GeoDataFrame) -> pandas.Series[Any]:
     """Find nearest node to a point"""
     return nearest(point, nodes)
 
 
-def nearest_edge(point: Point, edges: GeoDataFrame) -> "pandas.Series[Any]":
+def nearest_edge(point: Point, edges: GeoDataFrame) -> pandas.Series[Any]:
     """Find nearest edge to a point"""
     return nearest(point, edges)
 
 
-def nearest(geom: Geometry, gdf: GeoDataFrame) -> "pandas.Series[Any]":
+def nearest(geom: Geometry, gdf: GeoDataFrame) -> pandas.Series[Any]:
     """Find the element of a GeoDataFrame nearest a shapely geometry"""
     try:
         match_idx = gdf.sindex.nearest(geom, return_all=False)[1][0]
-        nearest_geom: "pandas.Series[Any]" = gdf.iloc[match_idx]
+        nearest_geom: pandas.Series[Any] = gdf.iloc[match_idx]
         return nearest_geom
 
     except TypeError:
@@ -759,9 +728,7 @@ def edges_intersecting_points(
             segments_coordinates = []
             for seg in intersection.geoms:
                 segments_coordinates.extend(list(seg.coords))
-            intersection = [
-                Point(p) for p, c in Counter(segments_coordinates).items() if c > 1
-            ]
+            intersection = [Point(p) for p, c in Counter(segments_coordinates).items() if c > 1]
             intersection = MultiPoint(intersection)
 
         # then extract the intersection points
@@ -770,23 +737,17 @@ def edges_intersecting_points(
     return hits_points
 
 
-def edges_intersecting(
-    line: LineString, edges: GeoDataFrame, tolerance: Optional[Number] = 1e-9
-) -> GeoDataFrame:
+def edges_intersecting(line: LineString, edges: GeoDataFrame, tolerance: Optional[Number] = 1e-9) -> GeoDataFrame:
     """Find edges intersecting line"""
     return intersects(line, edges, tolerance)
 
 
-def nodes_intersecting(
-    line: LineString, nodes: GeoDataFrame, tolerance: Optional[Number] = 1e-9
-) -> GeoDataFrame:
+def nodes_intersecting(line: LineString, nodes: GeoDataFrame, tolerance: Optional[Number] = 1e-9) -> GeoDataFrame:
     """Find nodes intersecting line"""
     return intersects(line, nodes, tolerance)
 
 
-def intersects(
-    geom: Geometry, gdf: GeoDataFrame, tolerance: Optional[Number] = 1e-9
-) -> GeoDataFrame:
+def intersects(geom: Geometry, gdf: GeoDataFrame, tolerance: Optional[Number] = 1e-9) -> GeoDataFrame:
     """Find the subset of a GeoDataFrame intersecting with a shapely geometry"""
     return _intersects(geom, gdf, tolerance)
 
@@ -796,9 +757,7 @@ def d_within(geom: Geometry, gdf: GeoDataFrame, distance: Number) -> GeoDataFram
     return _intersects(geom, gdf, distance)
 
 
-def _intersects(
-    geom: Geometry, gdf: GeoDataFrame, tolerance: Optional[Number] = 1e-9
-) -> GeoDataFrame:
+def _intersects(geom: Geometry, gdf: GeoDataFrame, tolerance: Optional[Number] = 1e-9) -> GeoDataFrame:
     if geom.is_empty:
         return geopandas.GeoDataFrame()
     buf = geom.buffer(tolerance)
@@ -831,9 +790,7 @@ def line_endpoints(line: LineString) -> Tuple[Point, Point]:
     return start, end
 
 
-def intersection_endpoints(
-    geom: Geometry, output: Optional[List[Point]] = None
-) -> List[Point]:
+def intersection_endpoints(geom: Geometry, output: Optional[List[Point]] = None) -> List[Point]:
     """Return the points from an intersection geometry
 
     It extracts the starting and ending points of intersection
@@ -855,11 +812,7 @@ def intersection_endpoints(
         output.append(end)
     # recursively for collections of geometries
     # note that there is no shared inheritance relationship
-    elif (
-        geom_type == "MultiPoint"
-        or geom_type == "MultiLineString"
-        or geom_type == "GeometryCollection"
-    ):
+    elif geom_type == "MultiPoint" or geom_type == "MultiLineString" or geom_type == "GeometryCollection":
         for geom_ in geom.geoms:
             output = intersection_endpoints(geom_, output)
 
@@ -956,10 +909,7 @@ def nearest_vertex_idx_on_line(point: Point, line: LineString) -> int:
     # splitting point)
     line_coords = np.array(line.coords)
     nearest_idx, _ = min(
-        [
-            (idx, point.distance(Point(coords)))
-            for idx, coords in enumerate(line_coords)
-        ],
+        [(idx, point.distance(Point(coords))) for idx, coords in enumerate(line_coords)],
         key=lambda item: item[1],
     )
     return nearest_idx
@@ -973,9 +923,7 @@ def nearest_point_on_line(point: Point, line: LineString) -> Point:
 def set_precision(geom: Geometry, precision: int) -> Geometry:
     """Set geometry precision"""
     geom_mapping = mapping(geom)
-    geom_mapping["coordinates"] = np.round(
-        np.array(geom_mapping["coordinates"]), precision
-    )
+    geom_mapping["coordinates"] = np.round(np.array(geom_mapping["coordinates"]), precision)
     return shape(geom_mapping)
 
 
@@ -995,9 +943,7 @@ def to_networkx(
         G.add_nodes_from(network.nodes.id.to_list())
 
         # add nodal positions from geom
-        for node_id, x, y in zip(
-            network.nodes.id, network.nodes.geometry.x, network.nodes.geometry.y
-        ):
+        for node_id, x, y in zip(network.nodes.id, network.nodes.geometry.x, network.nodes.geometry.y):
             G.nodes[node_id]["pos"] = (x, y)
 
         # get edges from network data
@@ -1023,9 +969,7 @@ def to_networkx(
         return G
 
 
-def to_igraph(
-    network: Network, directed: bool = False, weight_col: Optional[str] = None
-) -> "igraph.Graph":
+def to_igraph(network: Network, directed: bool = False, weight_col: Optional[str] = None) -> igraph.Graph:
     """Return an igraph Graph representation of the network
 
     Parameters
@@ -1120,3 +1064,377 @@ def add_component_ids(network: Network, id_col: str = "component_id") -> Network
         network.nodes.loc[node_mask, id_col] = count + 1
 
     return network
+
+
+def merge_networks(
+    networks: List[Network],
+    id_col: str = "id",
+    component_col: str = "component_id",
+) -> Network:
+    """Merge multiple networks, joining them at nodes with a shared location.
+
+    Use this to rejoin a network that was split, for example geographically
+    or by layer, and has shared nodes at border crossings or junctions.
+
+    Nodes are shared if their geometries are exactly equal. Consider running
+    `round_geometries` or `snap_nodes` first if coordinates might differ
+    slightly. Each shared location gives one node in the result, which takes
+    the whole row from the earliest network in the list. Its id is the first
+    non-null id found at that location, in network order.
+
+    An id which is already used by an earlier network at a different location
+    is renamed: string ids get a numeric suffix (`node_0_1`), numeric ids get
+    the next unused integer. Edge ids are treated in the same way. Null ids
+    are left null: run `add_ids` afterwards to fill them.
+
+    If edges have `from_id` and `to_id` columns, these are updated to follow
+    any node ids that changed. Values which are null or do not match a node id
+    in the same network are left as they are.
+
+    An edge is dropped if an earlier network has an edge with exactly the same
+    geometry. Edges with equal geometry within one network are all kept, and
+    so are edges with reversed geometry.
+
+    If nodes have a `component_col` column, labels are updated to account for
+    components which are joined by the merge, and numbered from 1 in descending
+    order of node count (as `add_component_ids` would). Edges with the column
+    are relabelled to match. This does not need `from_id` and `to_id`.
+
+    The result has a new index on nodes and edges. Warnings report any ids
+    renamed or left null, nodes collapsed within one network, edge endpoints
+    which could not be matched to a node id, and networks without a CRS.
+
+    Parameters
+    ----------
+    networks : list of Network
+    id_col : default "id"
+        Column name used to identify nodes and edges
+    component_col : default "component_id"
+        Column name used to label connected components
+
+    Raises
+    ------
+    ValueError
+        If, within one network's nodes or edges, non-null ids are duplicated;
+        if any geometry is null or empty; if ids are numeric in one network
+        and not in another; if networks have different CRS; or if
+        `component_col` is present for some nodes (or edges) and missing or
+        null for others.
+    """
+    if len(networks) == 0:
+        warnings.warn("Merging zero networks to return empty network.")
+        return Network()
+
+    crs = _merge_common_crs(networks)
+    nodes, node_net, node_id_kind = _merge_stack([network.nodes for network in networks], "nodes", id_col, crs)
+    edges, edge_net, edge_id_kind = _merge_stack([network.edges for network in networks], "edges", id_col, crs)
+    n_renamed = 0
+    n_null = 0
+
+    # Identify nodes by location: location_codes numbers each distinct geometry
+    # in order of first appearance, and first_pos gives the row which is kept.
+    location_codes, locations = pandas.factorize(nodes.geometry.to_wkb())
+    first_pos = np.flatnonzero(~pandas.Series(location_codes).duplicated().to_numpy())
+    n_collapsed = int(pandas.DataFrame({"network": node_net, "location": location_codes}).duplicated().sum())
+    merged_nodes = nodes.iloc[first_pos].reset_index(drop=True)
+
+    # Lookup from (network, node id) to the id of the merged node
+    node_lookup = pandas.MultiIndex.from_arrays([[], []])
+    node_lookup_ids = np.array([], dtype=object)
+
+    if id_col in nodes.columns:
+        ids = nodes[id_col]
+        with_id = np.flatnonzero(ids.notna().to_numpy())
+        # first row with an id at each location, which provides the merged id
+        source = pandas.Series(with_id).groupby(location_codes[with_id]).first()
+        merged_ids = ids.iloc[source.to_numpy()]
+        merged_ids.index = source.index
+        merged_ids = merged_ids.reindex(range(len(locations)))
+        # earlier rows have priority to keep their id if ids collide
+        priority = source.sort_values().index.to_numpy()
+        merged_ids, n = _merge_unique_ids(merged_ids, priority, ids, node_id_kind == "numeric")
+        n_renamed += n
+        n_null += int(merged_ids.isna().sum())
+        merged_nodes[id_col] = merged_ids.set_axis(merged_nodes.index)
+
+        node_lookup = pandas.MultiIndex.from_arrays([node_net[with_id], ids.iloc[with_id]])
+        lookup_ids = merged_ids.iloc[location_codes[with_id]]
+        if pandas.api.types.is_integer_dtype(ids.dtype):
+            lookup_ids = lookup_ids.astype(ids.dtype)
+        node_lookup_ids = lookup_ids.to_numpy(dtype=object)
+
+    # Keep an edge unless an earlier network has the same geometry
+    if len(edges):
+        edge_codes, _ = pandas.factorize(edges.geometry.to_wkb())
+        first_net = pandas.Series(edge_net).groupby(edge_codes).transform("min")
+        keep = edge_net == first_net.to_numpy()
+        edges = edges[keep].reset_index(drop=True)
+        edge_net = edge_net[keep]
+
+    if id_col in edges.columns:
+        edge_ids, n = _merge_unique_ids(
+            edges[id_col],
+            np.arange(len(edges)),
+            edges[id_col],
+            edge_id_kind == "numeric",
+        )
+        n_renamed += n
+        n_null += int(edge_ids.isna().sum())
+        edges[id_col] = edge_ids
+
+    n_unmatched = 0
+    if {"from_id", "to_id"}.issubset(edges.columns):
+        for col in ("from_id", "to_id"):
+            edges[col], n = _merge_remap(edges[col], edge_net, node_lookup, node_lookup_ids)
+            n_unmatched += n
+
+    _merge_components(
+        nodes, node_net, location_codes, first_pos, merged_nodes, edges, edge_net,
+        component_col,
+    )  # fmt: skip
+
+    if n_renamed:
+        warnings.warn(
+            f"merge_networks: renamed {n_renamed} {id_col} value(s) which were already used by an earlier network."
+        )
+    if n_null:
+        warnings.warn(f"merge_networks: {n_null} node(s) or edge(s) have a null {id_col}. Use add_ids to set new ids.")
+    if n_collapsed:
+        warnings.warn(
+            f"merge_networks: dropped {n_collapsed} node(s) at the same location as another node in the same network."
+        )
+    if n_unmatched:
+        warnings.warn(
+            f"merge_networks: left {n_unmatched} from_id or to_id value(s) "
+            f"unchanged, which are null or do not match a node {id_col} in the "
+            "same network."
+        )
+
+    return Network(merged_nodes, edges)
+
+
+def _merge_common_crs(networks: List[Network]) -> Optional[pyproj.CRS]:
+    """Find the CRS shared by all non-empty nodes and edges, or None if none is set"""
+    crs = None
+    crs_label = ""
+    missing = []
+    for network_idx, network in enumerate(networks):
+        for kind, frame in (("nodes", network.nodes), ("edges", network.edges)):
+            if frame.empty:
+                continue
+            label = f"{kind} in network {network_idx}"
+            if frame.crs is None:
+                missing.append(label)
+            elif crs is None:
+                crs = frame.crs
+                crs_label = label
+            elif frame.crs != crs:
+                raise ValueError(
+                    f"merge_networks: {label} have CRS {frame.crs.name!r} but "
+                    f"{crs_label} have CRS {crs.name!r}. Use to_crs to give all "
+                    "networks the same CRS before merging."
+                )
+    if crs is not None and missing:
+        warnings.warn(f"merge_networks: assuming CRS {crs.name!r} for {', '.join(missing)}, which have no CRS set.")
+    return crs
+
+
+def _merge_stack(
+    frames: List[GeoDataFrame], kind: str, id_col: str, crs: Optional[pyproj.CRS]
+) -> Tuple[GeoDataFrame, npt.NDArray[np.int64], Optional[str]]:
+    """Check and concatenate the nodes (or edges) from each network.
+
+    Returns the concatenated frame with a new index, the index of the network
+    that each row came from, and the kind of ids found ("numeric", another
+    inferred type name, or None if there are no ids).
+    """
+    checked = []
+    network_idx_parts = []
+    geom_col = None
+    id_kind = None
+    for network_idx, frame in enumerate(frames):
+        if frame.empty:
+            continue
+        label = f"{kind} in network {network_idx}"
+        frame = frame.copy()
+        if geom_col is None:
+            geom_col = geometry_column_name(frame)
+        elif geometry_column_name(frame) != geom_col:
+            frame = frame.rename_geometry(geom_col)
+
+        invalid = frame.geometry.isna() | frame.geometry.is_empty
+        if invalid.any():
+            raise ValueError(f"merge_networks: {label} have {int(invalid.sum())} null or empty geometries.")
+
+        if id_col in frame.columns:
+            ids = frame[id_col].dropna()
+            duplicated = ids[ids.duplicated()]
+            if len(duplicated):
+                examples = sorted({str(value) for value in duplicated})[:10]
+                raise ValueError(
+                    f"merge_networks: {label} have duplicated {id_col} values, "
+                    f"including {examples}. Use add_ids and add_topology to set "
+                    "unique ids before merging."
+                )
+            if len(ids):
+                frame_id_kind = pandas.api.types.infer_dtype(ids, skipna=True)
+                if frame_id_kind in ("integer", "floating", "mixed-integer-float"):
+                    frame_id_kind = "numeric"
+                if id_kind is None:
+                    id_kind = frame_id_kind
+                elif frame_id_kind != id_kind:
+                    raise ValueError(
+                        f"merge_networks: {label} have {id_col} values of type "
+                        f"{frame_id_kind}, but earlier networks have {id_kind}."
+                    )
+
+        if crs is not None and frame.crs is None:
+            frame = frame.set_crs(crs)
+        checked.append(frame)
+        network_idx_parts.append(np.full(len(frame), network_idx, dtype=np.int64))
+
+    if not checked:
+        return GeoDataFrame(geometry=[], crs=crs), np.array([], dtype=np.int64), None
+
+    stacked = pandas.concat(checked, axis=0, sort=False, ignore_index=True)
+    return stacked, np.concatenate(network_idx_parts), id_kind
+
+
+def _merge_unique_ids(
+    ids: pandas.Series[Any],
+    priority: npt.NDArray[Any],
+    reserved: pandas.Series[Any],
+    numeric: bool,
+) -> Tuple[pandas.Series[Any], int]:
+    """Rename duplicated non-null ids, returning the ids and the number renamed.
+
+    `priority` gives positions in `ids`, in order of their claim to keep an id.
+    New ids avoid all values in `ids` and in `reserved`.
+    """
+    by_priority = ids.iloc[priority]
+    duplicated = by_priority.notna() & by_priority.duplicated(keep="first")
+    to_rename = by_priority.index[duplicated.to_numpy()]
+    if len(to_rename) == 0:
+        return ids, 0
+
+    ids = ids.copy()
+    new_ids: Any
+    if numeric:
+        start = int(np.floor(max(ids.max(), reserved.max()))) + 1
+        new_ids = np.arange(start, start + len(to_rename))
+    else:
+        used = set(ids.dropna()) | set(reserved.dropna())
+        next_suffix: Dict[Any, int] = {}
+        new_ids = []
+        for value in ids.loc[to_rename]:
+            suffix = next_suffix.get(value, 1)
+            while f"{value}_{suffix}" in used:
+                suffix += 1
+            next_suffix[value] = suffix + 1
+            used.add(f"{value}_{suffix}")
+            new_ids.append(f"{value}_{suffix}")
+    ids.loc[to_rename] = new_ids
+    return ids, len(to_rename)
+
+
+def _merge_remap(
+    values: pandas.Series[Any],
+    network_idx: npt.NDArray[np.int64],
+    lookup: pandas.MultiIndex,
+    lookup_ids: npt.NDArray[Any],
+) -> Tuple[pandas.Series[Any], int]:
+    """Replace node ids with merged node ids, where (network, id) is in `lookup`.
+
+    Returns the values and the number which were null or not found.
+    """
+    found_at = np.full(len(values), -1)
+    present = values.notna().to_numpy()
+    if present.any() and len(lookup):
+        found_at[present] = lookup.get_indexer(pandas.MultiIndex.from_arrays([network_idx[present], values[present]]))
+    found = np.flatnonzero(found_at >= 0)
+    new_values = lookup_ids[found_at[found]]
+    changed = new_values != values.to_numpy(dtype=object)[found]
+    if changed.any():
+        # go via object dtype in case the new ids are of a different type
+        values = values.astype(object)
+        values.iloc[found[changed]] = new_values[changed]
+        values = values.infer_objects()
+    return values, len(values) - len(found)
+
+
+def _merge_components(
+    nodes: GeoDataFrame,
+    node_net: npt.NDArray[np.int64],
+    location_codes: npt.NDArray[Any],
+    first_pos: npt.NDArray[Any],
+    merged_nodes: GeoDataFrame,
+    edges: GeoDataFrame,
+    edge_net: npt.NDArray[np.int64],
+    component_col: str,
+) -> None:
+    """Update component labels on merged_nodes and edges in place.
+
+    Each (network, label) pair found on nodes is a group. Groups which have a
+    node at the same location are joined into one component.
+    """
+    if component_col not in nodes.columns:
+        if component_col in edges.columns:
+            raise ValueError(
+                f"merge_networks: edges have {component_col} but nodes do not, "
+                "so components cannot be updated. Label the nodes or drop the "
+                "column before merging."
+            )
+        return
+    for kind, frame in (("nodes", nodes), ("edges", edges)):
+        if component_col in frame.columns and frame[component_col].isna().any():
+            raise ValueError(
+                f"merge_networks: {component_col} is missing or null for some "
+                f"{kind}. Label every network or drop the column before merging."
+            )
+
+    pairs = pandas.DataFrame({"network": node_net, "label": nodes[component_col]})
+    group_codes = pairs.groupby(["network", "label"], sort=False).ngroup().to_numpy()
+    groups = pandas.MultiIndex.from_frame(pairs.drop_duplicates())
+
+    # Union-find over groups, joining each pair of groups which share a location
+    parent = list(range(len(groups)))
+
+    def find(group: int) -> int:
+        root = group
+        while parent[root] != root:
+            root = parent[root]
+        while parent[group] != root:
+            parent[group], group = root, parent[group]
+        return root
+
+    links = (
+        pandas.DataFrame({"location": location_codes, "group": group_codes})
+        .drop_duplicates()
+        .sort_values("location", kind="stable")
+    )
+    link_location = links.location.to_numpy()
+    link_group = links.group.to_numpy()
+    same_location = np.flatnonzero(link_location[1:] == link_location[:-1])
+    for left, right in zip(link_group[same_location].tolist(), link_group[same_location + 1].tolist()):
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[max(left_root, right_root)] = min(left_root, right_root)
+    roots = np.array([find(group) for group in range(len(groups))])
+
+    # Number components from 1 by descending count of merged nodes. The root of
+    # a component is its earliest group, so ties keep the order of appearance.
+    merged_node_roots = roots[group_codes[first_pos]]
+    counts = pandas.Series(merged_node_roots).value_counts(sort=False)
+    ordered = counts.sort_index().sort_values(ascending=False, kind="stable")
+    new_labels = np.zeros(len(groups), dtype=np.int64)
+    new_labels[ordered.index.to_numpy()] = np.arange(1, len(ordered) + 1)
+
+    merged_nodes[component_col] = new_labels[merged_node_roots]
+    if component_col in edges.columns:
+        edge_groups = groups.get_indexer(pandas.MultiIndex.from_arrays([edge_net, edges[component_col]]))
+        if (edge_groups == -1).any():
+            raise ValueError(
+                f"merge_networks: {int((edge_groups == -1).sum())} edge(s) have a "
+                f"{component_col} which is not used by any node in the same network."
+            )
+        edges[component_col] = new_labels[roots[edge_groups]]

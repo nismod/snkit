@@ -99,10 +99,11 @@ Run the tests using [pytest](https://docs.pytest.org):
 
     python -m pytest
 
-Run formatting and linting using [ruff](https://docs.astral.sh/ruff/):
+Run linting and formatting using [ruff](https://docs.astral.sh/ruff/). Linting is configured
+in `pyproject.toml`. Continuous integration runs `ruff check` and `ruff format --check`:
 
-    ruff format
     ruff check
+    ruff format
 
 Run type-checking using [mypy](https://mypy.readthedocs.io/):
 
