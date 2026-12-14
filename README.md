@@ -1,5 +1,5 @@
 [![Documentation Status](https://readthedocs.org/projects/snkit/badge/?version=latest)](https://snkit.readthedocs.io/en/latest/?badge=latest)
-[![Build](https://github.com/tomalrussell/snkit/actions/workflows/test.yml/badge.svg)](https://github.com/tomalrussell/snkit/actions/workflows/test.yml)
+[![Build](https://github.com/nismod/snkit/actions/workflows/test.yml/badge.svg)](https://github.com/nismod/snkit/actions/workflows/test.yml)
 [![License](https://img.shields.io/pypi/l/snkit.svg)](https://opensource.org/licenses/MIT)
 [![PyPI version](https://img.shields.io/pypi/v/snkit.svg)](https://pypi.org/project/snkit/)
 [![DOI](https://zenodo.org/badge/129739785.svg)](https://doi.org/10.5281/zenodo.3269518)
@@ -67,29 +67,38 @@ Install or upgrade `snkit` using pip:
     pip install --upgrade snkit
 
 See the [demo
-notebook](https://github.com/tomalrussell/snkit/blob/master/notebooks/snkit-demo.ipynb) for a
+notebook](https://github.com/nismod/snkit/blob/master/notebooks/snkit-demo.ipynb) for a
 small demonstration.
 
 ## Development
 
 Clone this repository:
 
-    git clone git@github.com:tomalrussell/snkit.git
+    git clone git@github.com:nismod/snkit.git
 
 Maybe set up a virtualenv or conda environment, as you wish. Then install `snkit` in editable
 mode, with development packages:
 
-    pip install -e .[dev]
+    pip install -e .[dev,docs,networkx,igraph]
 
 Run the tests:
 
     python -m pytest tests/
+
+With [`uv`](https://docs.astral.sh/uv/), for a local `.venv` and an editable install:
+
+    uv sync --all-extras
+    uv run pytest
 
 ### Development checks
 
 Configure the [pre-commit](https://pre-commit.com/) checks:
 
     pre-commit install
+
+To run all the checks over all the files, on demand:
+
+    pre-commit run --all-files
 
 There are several tools and helpers set up to run automatically, on `git commit`
 and in [GitHub Actions](https://docs.github.com/en/actions) continuous

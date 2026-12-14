@@ -21,4 +21,4 @@ help:
 
 clean:
 	 rm -rf build/html/*
-	 rm -rf source/api 
+	 rm -rf source/api
