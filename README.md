@@ -76,19 +76,32 @@ Clone this repository:
 
     git clone git@github.com:nismod/snkit.git
 
-Maybe set up a virtualenv or conda environment, as you wish. Then install `snkit` in editable
-mode, with development packages:
+The core of `snkit` is written in Rust, in the `core` directory, so install a
+[Rust toolchain](https://rustup.rs/) first.
+
+Maybe set up a virtualenv or conda environment, as you wish. Then build and install `snkit`
+in editable mode, with development packages:
 
     pip install -e .[dev,docs,networkx,igraph]
+
+Run that command again to rebuild the core after changing any Rust code.
 
 Run the tests:
 
     python -m pytest tests/
+    cargo test --manifest-path core/Cargo.toml
 
 With [`uv`](https://docs.astral.sh/uv/), for a local `.venv` and an editable install:
 
     uv sync --all-extras
     uv run pytest
+
+The property tests use [Hypothesis](https://hypothesis.readthedocs.io), which runs 100
+generated examples per test by default. For a faster local loop, or a deeper run,
+choose a profile (defined in `tests/conftest.py`):
+
+    HYPOTHESIS_PROFILE=quick uv run pytest      # 10 examples
+    HYPOTHESIS_PROFILE=thorough uv run pytest   # 1000 examples
 
 ### Development checks
 
@@ -117,6 +130,11 @@ in `pyproject.toml`. Continuous integration runs `ruff check` and `ruff format -
 Run type-checking using [mypy](https://mypy.readthedocs.io/):
 
     mypy --strict .
+
+Format and lint the Rust code:
+
+    cargo fmt --manifest-path core/Cargo.toml
+    cargo clippy --manifest-path core/Cargo.toml --all-targets --features python
 
 ## Testimonials 💯 👍 😊
 

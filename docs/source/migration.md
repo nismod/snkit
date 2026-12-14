@@ -1,0 +1,60 @@
+# Migrating from snkit 1
+
+snkit 2.0 keeps the functions of `snkit.network` and their results. This page
+lists what changes for existing code.
+
+## Installing
+
+snkit 2.0 includes a compiled extension and needs Python 3.11 or later. `pip
+install snkit` installs a prebuilt wheel on Linux, macOS and Windows. Installing
+from source needs a [Rust toolchain](https://rustup.rs/).
+
+`pyarrow` is now a required dependency.
+
+## Changing the tables of a network
+
+A `Network` holds its nodes and edges in the compiled core. `network.nodes` and
+`network.edges` each return a new GeoDataFrame. Changing a returned frame no
+longer changes the network:
+
+```python
+network.edges["speed"] = 50  # changes a copy, and the network keeps its edges
+```
+
+Assign a whole table to change the network:
+
+```python
+network.edges = network.edges.assign(speed=50)
+```
+
+The same applies to any change made in place, such as `network.nodes.loc[mask,
+"kind"] = "port"` or `network.edges.geometry = ...`. Take the frame, change it,
+and assign it back:
+
+```python
+nodes = network.nodes
+nodes.loc[mask, "kind"] = "port"
+network.nodes = nodes
+```
+
+A network no longer follows later changes to a GeoDataFrame it was created from.
+
+`Network.set_crs` and `Network.to_crs` still change the network.
+
+## Loose and strict networks
+
+Creating a `Network` stores the tables as given, as before. Such a network is
+*loose*. `Network.to_strict()` checks that the tables form a consistent topology
+and returns a *strict* network, or raises an error that lists every problem.
+`Network.problems()` returns the same list.
+
+Functions from snkit 1 accept either kind of network. They return loose
+networks, and their IDs are text such as `node_0`, where a strict network needs
+unsigned 64-bit integers.
+
+## Arrow and GeoParquet
+
+`Network` accepts Arrow tables as well as GeoDataFrames. `Network.nodes_arrow`
+and `Network.edges_arrow` return the tables as the network holds them.
+`snkit.network.read_parquet` and `Network.to_parquet` read and write GeoParquet
+files without converting to GeoDataFrames.

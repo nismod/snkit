@@ -32,6 +32,8 @@ except ImportError:
 
 from collections import Counter
 
+from snkit import _arrow, _core
+
 from geopandas import GeoDataFrame
 from shapely import Geometry
 from shapely.geometry import (
@@ -73,35 +75,126 @@ else:
 
 Number = Union[int, float]
 
+# With copy-on-write, a shallow copy of a frame cannot change the original.
+# pandas 3 always works this way, and pandas 2 does when the option is set.
+COPY_ON_WRITE: bool = int(pandas.__version__.split(".")[0]) >= 3 or bool(pandas.options.mode.copy_on_write)
+
 
 class Network:
     """A Network is composed of nodes (points in space) and edges (lines)
 
+    The network holds its tables in the compiled core as Arrow. `nodes` and
+    `edges` each return a new GeoDataFrame, so changing a returned frame does
+    not change the network. To change the network, assign a whole table::
+
+        network.edges = network.edges.assign(speed=50)
+
+    A network is *loose* when it is created: the tables are stored as given
+    and nothing is checked or cleaned. `to_strict` checks that the tables are
+    a consistent topology and returns a *strict* network.
+
     Parameters
     ----------
-    nodes : geopandas.GeoDataFrame, optional
-    edges : geopandas.GeoDataFrame, optional
-
-    Attributes
-    ----------
-    nodes : geopandas.GeoDataFrame
-    edges : geopandas.GeoDataFrame
+    nodes : geopandas.GeoDataFrame or Arrow table, optional
+    edges : geopandas.GeoDataFrame or Arrow table, optional
+        An Arrow table is any object with an ``__arrow_c_stream__`` method,
+        such as a ``pyarrow.Table``. Its geometry column has a GeoArrow
+        extension name, or is a binary column of WKB named ``geometry``.
 
     """
 
-    def __init__(self, nodes: Optional[GeoDataFrame] = None, edges: Optional[GeoDataFrame] = None):
+    def __init__(self, nodes: Optional[Any] = None, edges: Optional[Any] = None):
         """ """
-        if nodes is None:
-            nodes = GeoDataFrame(geometry=[])
-        self.nodes = nodes
+        nodes_table, nodes_geometry = _arrow.to_arrow(nodes)
+        edges_table, edges_geometry = _arrow.to_arrow(edges)
+        self._core = _core.Network(nodes_table, edges_table, nodes_geometry, edges_geometry)
+        self._frames: Dict[str, GeoDataFrame] = {}
 
-        if edges is None:
-            edges = GeoDataFrame(geometry=[])
-        self.edges = edges
+    @classmethod
+    def _wrap(cls, core: _core.Network) -> Network:
+        network = cls.__new__(cls)
+        network._core = core
+        network._frames = {}
+        return network
+
+    def _frame(self, which: _arrow.Which) -> GeoDataFrame:
+        if which not in self._frames:
+            self._frames[which] = _arrow.to_frame(self._core, which)
+        # hand out a copy, so that a change to it cannot reach the frame kept here
+        frame: GeoDataFrame = self._frames[which].copy(deep=not COPY_ON_WRITE)
+        return frame
+
+    @property
+    def nodes(self) -> GeoDataFrame:
+        """The nodes, as a new GeoDataFrame. Assign a table to replace the nodes."""
+        return self._frame("nodes")
+
+    @nodes.setter
+    def nodes(self, nodes: Any) -> None:
+        self._core = self._core.with_nodes(*_arrow.to_arrow(nodes))
+        self._frames.pop("nodes", None)
+
+    @property
+    def edges(self) -> GeoDataFrame:
+        """The edges, as a new GeoDataFrame. Assign a table to replace the edges."""
+        return self._frame("edges")
+
+    @edges.setter
+    def edges(self, edges: Any) -> None:
+        self._core = self._core.with_edges(*_arrow.to_arrow(edges))
+        self._frames.pop("edges", None)
+
+    @property
+    def nodes_arrow(self) -> Any:
+        """The nodes as a ``pyarrow.Table``, as the network holds them."""
+        return _arrow.to_table(self._core, "nodes")
+
+    @property
+    def edges_arrow(self) -> Any:
+        """The edges as a ``pyarrow.Table``, as the network holds them."""
+        return _arrow.to_table(self._core, "edges")
+
+    @property
+    def is_strict(self) -> bool:
+        """Whether the network has been checked as strict. See `to_strict`."""
+        return self._core.is_strict
+
+    def problems(self) -> List[str]:
+        """List what stops the network from being strict. A strict network has no problems."""
+        return self._core.problems()
+
+    def to_strict(self) -> Network:
+        """Check the network and return it as a strict network.
+
+        A strict network satisfies these rules:
+
+        - Node ``id`` values are unique, and edge ``id`` values are unique.
+          They are unsigned 64-bit integers.
+        - The ``from_id`` and ``to_id`` of every edge are the ``id`` of a node.
+        - Each node is a point. Each edge is a line that starts exactly at the
+          point of its ``from_id`` node and ends exactly at the point of its
+          ``to_id`` node.
+        - Coordinates are finite XY values.
+        - Nodes and edges have the same coordinate reference system.
+
+        No value changes. A strict network holds its geometry as GeoArrow
+        points and lines, whatever the encoding was.
+
+        Raises
+        ------
+        ValueError
+            If any rule is broken. The message lists every problem, as
+            `problems` does.
+        """
+        return Network._wrap(self._core.to_strict())
+
+    def __repr__(self) -> str:
+        state = "strict" if self.is_strict else "loose"
+        return f"<snkit.Network: {self._core.num_nodes} nodes, {self._core.num_edges} edges, {state}>"
 
     def copy(self) -> Network:
-        """Return a Network with copies of the nodes and edges GeoDataFrames"""
-        return Network(self.nodes.copy(), self.edges.copy())
+        """Return a Network with the same nodes and edges"""
+        return Network._wrap(self._core)
 
     def set_crs(
         self,
@@ -124,9 +217,8 @@ class Network:
             replace the existing CRS, even when both are not equal.
 
         """
-        inplace = True
-        self.edges.set_crs(crs, epsg, inplace, allow_override)
-        self.nodes.set_crs(crs, epsg, inplace, allow_override)
+        self.edges = self.edges.set_crs(crs, epsg, allow_override=allow_override)
+        self.nodes = self.nodes.set_crs(crs, epsg, allow_override=allow_override)
 
     def to_crs(self, crs: Optional[pyproj.CRS] = None, epsg: Optional[int] = None) -> None:
         """Transform network nodes and edges geometries to a new coordinate
@@ -141,9 +233,8 @@ class Network:
             EPSG code specifying output projection.
 
         """
-        inplace = True
-        self.edges.to_crs(crs, epsg, inplace)
-        self.nodes.to_crs(crs, epsg, inplace)
+        self.edges = self.edges.to_crs(crs, epsg)
+        self.nodes = self.nodes.to_crs(crs, epsg)
 
     def to_file(
         self,
@@ -167,6 +258,52 @@ class Network:
         """
         self.nodes.to_file(filename, layer=nodes_layer, **kwargs)
         self.edges.to_file(filename, layer=edges_layer, **kwargs)
+
+    def to_parquet(
+        self,
+        nodes: Optional[_arrow.Path] = None,
+        edges: Optional[_arrow.Path] = None,
+        **kwargs: Any,
+    ) -> None:
+        """Write nodes and edges to GeoParquet files, with geometry as WKB.
+
+        Any additional keyword arguments are passed through to `pyarrow.parquet.write_table`.
+
+        Parameters
+        ----------
+        nodes : path, optional
+            File to write the nodes to. The nodes are not written without it.
+        edges : path, optional
+            File to write the edges to. The edges are not written without it.
+        """
+        if nodes is not None:
+            _arrow.write_parquet(self._core, "nodes", nodes, **kwargs)
+        if edges is not None:
+            _arrow.write_parquet(self._core, "edges", edges, **kwargs)
+
+
+def read_parquet(
+    nodes: Optional[_arrow.Path] = None,
+    edges: Optional[_arrow.Path] = None,
+    **kwargs: Any,
+) -> Network:
+    """Read nodes and edges from GeoParquet files.
+
+    The files are read as Arrow and are not converted to GeoDataFrames. The
+    network is loose, as any new network is.
+
+    Any additional keyword arguments are passed through to `pyarrow.parquet.read_table`.
+
+    Parameters
+    ----------
+    nodes : path, optional
+        File of nodes. Without it the network has no nodes.
+    edges : path, optional
+        File of edges. Without it the network has no edges.
+    """
+    nodes_table, nodes_geometry = (None, None) if nodes is None else _arrow.read_parquet(nodes, **kwargs)
+    edges_table, edges_geometry = (None, None) if edges is None else _arrow.read_parquet(edges, **kwargs)
+    return Network._wrap(_core.Network(nodes_table, edges_table, nodes_geometry, edges_geometry))
 
 
 def read_file(
@@ -276,8 +413,12 @@ def round_geometries(network: Network, precision: int = 3) -> Network:
 
     _set_precision = partial(set_precision, precision=precision)
 
-    network.nodes.geometry = network.nodes.geometry.apply(_set_precision)
-    network.edges.geometry = network.edges.geometry.apply(_set_precision)
+    nodes = network.nodes
+    nodes.geometry = nodes.geometry.apply(_set_precision)
+    network.nodes = nodes
+    edges = network.edges
+    edges.geometry = edges.geometry.apply(_set_precision)
+    network.edges = edges
     return network
 
 
@@ -530,7 +671,9 @@ def merge_edges(network: Network, id_col: Optional[str] = "id", by: Optional[Lis
       edges have different values.
     """
     if "degree" not in network.nodes.columns:
-        network.nodes["degree"] = network.nodes[id_col].apply(lambda x: node_connectivity_degree(x, network))
+        nodes = network.nodes
+        nodes["degree"] = nodes[id_col].apply(lambda x: node_connectivity_degree(x, network))
+        network.nodes = nodes
 
     degree2 = list(network.nodes[id_col].loc[network.nodes.degree == 2])
     d2_set = set(degree2)
@@ -1050,19 +1193,23 @@ def add_component_ids(network: Network, id_col: str = "component_id") -> Network
     connected_parts = get_connected_components(network)
 
     # init id_col
-    network.edges[id_col] = 0
-    network.nodes[id_col] = 0
+    edges = network.edges
+    nodes = network.nodes
+    edges[id_col] = 0
+    nodes[id_col] = 0
 
     # add unique id for each graph component
     for count, part in enumerate(connected_parts):
         # edges
-        edge_mask = network.edges.from_id.isin(part).values
-        network.edges.loc[edge_mask, id_col] = count + 1
+        edge_mask = edges.from_id.isin(part).values
+        edges.loc[edge_mask, id_col] = count + 1
 
         # nodes
-        node_mask = network.nodes.id.isin(part).values
-        network.nodes.loc[node_mask, id_col] = count + 1
+        node_mask = nodes.id.isin(part).values
+        nodes.loc[node_mask, id_col] = count + 1
 
+    network.edges = edges
+    network.nodes = nodes
     return network
 
 

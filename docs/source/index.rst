@@ -62,8 +62,8 @@ package to help clean spatial networks data.
 
 .. include:: ../../README.md
    :parser: myst_parser.sphinx_
-   :start-line: 113
-   :end-line: 138
+   :start-line: 124
+   :end-line: 149
 
 
 .. toctree::
@@ -79,6 +79,7 @@ Contents
 
    Getting Started <getting_started>
    Design for 2.0 <design>
+   Migrating from snkit 1 <migration>
 
 .. toctree::
    :maxdepth: 3

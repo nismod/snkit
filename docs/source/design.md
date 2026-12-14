@@ -74,6 +74,12 @@ A strict network satisfies these invariants:
 - Coordinates are finite XY values.
 - Both tables share one coordinate reference system (CRS).
 
+IDs are in columns named `id`, `from_id` and `to_id`. A strict network holds
+its geometry as GeoArrow points and lines with interleaved XY coordinates.
+Checking a network may therefore change how geometry is encoded, but it
+changes no coordinate and no other value. A network is refused, with a list
+of every problem found, if making it strict would need any value to change.
+
 A strict network is a faithful record of the topology the user has. It is not
 necessarily clean. Isolated nodes, parallel edges, self-loops, zero-length
 edges, distinct nodes at the same coordinates and lines that cross without a
@@ -170,7 +176,7 @@ inputs with GDAL's Arrow interface and check that coordinates are not
 rounded.
 
 snkit 2.0 requires the compiled extension. It is distributed as wheels for
-Linux, macOS and Windows, and there is no pure-Python fallback. Python 3.10
+Linux, macOS and Windows, and there is no pure-Python fallback. Python 3.11
 is the oldest supported version.
 
 ## Execution
@@ -247,7 +253,7 @@ the multimodal pipeline, and follow later.
 - Design streams, out-of-core backends, partitioning and stitching, and
   Slurm execution, using the results of the previous step.
 
-Until this is donw, `main` publishes only pre-releases of 2.0.
+Until this is done, `main` publishes only pre-releases of 2.0.
 
 The Rust crate is not published separately until the model is stable.
 

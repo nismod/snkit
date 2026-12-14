@@ -821,7 +821,7 @@ def test_drop_duplicate_geometries_subset_and_keep():
 @mark.skipif(not USE_NX, reason="networkx not available")
 def test_to_networkx(connected):
     """Test conversion to networkx"""
-    connected.nodes["id"] = ["n" + str(i) for i in connected.nodes.index]
+    connected.nodes = connected.nodes.assign(id=["n" + str(i) for i in connected.nodes.index])
     connected = snkit.network.add_topology(connected)
     G = snkit.network.to_networkx(connected)
 
