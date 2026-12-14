@@ -66,9 +66,7 @@ def test_split_multilinestrings_rejects_non_line_geometry():
 
 def test_merge_multilinestring_variants():
     connected = MultiLineString([[(0, 0), (1, 0)], [(1, 0), (2, 0)]])
-    ring = MultiLineString(
-        [[(0, 0), (1, 0)], [(1, 0), (0.5, 1)], [(0.5, 1), (0, 0)]]
-    )
+    ring = MultiLineString([[(0, 0), (1, 0)], [(1, 0), (0.5, 1)], [(0.5, 1), (0, 0)]])
     line = LineString([(0, 0), (1, 0)])
 
     assert network.merge_multilinestring(connected) == LineString([(0, 0), (1, 0), (2, 0)])
