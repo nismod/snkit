@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling", "hatch-vcs"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
 
 [project]
 name = "snkit"
@@ -19,11 +19,11 @@ classifiers = [
     "Topic :: Scientific/Engineering :: GIS",
     "Topic :: Utilities",
 ]
-requires-python = ">=3.9"
-dependencies = ["geopandas>=1.0", "numpy", "pandas", "shapely>=2.0"]
+requires-python = ">=3.11"
+dependencies = ["geopandas>=1.0", "numpy", "pandas", "pyarrow>=15", "shapely>=2.0"]
 
 [project.optional-dependencies]
-dev = ["mypy", "nbstripout", "pre-commit", "pytest", "pytest-cov", "ruff"]
+dev = ["hypothesis", "maturin>=1.5,<2", "mypy", "nbstripout", "pre-commit", "pytest", "pytest-cov", "ruff"]
 docs = ["myst-parser", "sphinx"]
 networkx = ["networkx>=3.0"]
 igraph = ["python-igraph>=1.0"]
@@ -32,14 +32,13 @@ igraph = ["python-igraph>=1.0"]
 Homepage = "https://snkit.readthedocs.io/en/latest/"
 Source = "https://github.com/tomalrussell/snkit"
 
-[tool.hatch.version]
-source = "vcs"
-
-[tool.hatch.build.hooks.vcs]
-version-file = "src/snkit/_version.py"
-
-[tool.hatch.build.targets.sdist]
-include = ["/src"]
+[tool.maturin]
+# The core is a Rust crate in core/, built into the package as snkit._core.
+# The version of the package is the version of that crate.
+manifest-path = "core/Cargo.toml"
+python-source = "src"
+module-name = "snkit._core"
+features = ["python"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
@@ -47,7 +46,6 @@ addopts = "--cov=snkit --cov-report=term-missing"
 
 [tool.coverage.run]
 branch = true
-omit = ["src/snkit/_version.py"]
 
 [tool.ruff]
 src = ["src"]
@@ -61,5 +59,5 @@ select = ["E", "F", "W"]
 exclude = ['venv', '.venv', 'build', 'docs', 'tests']
 
 [[tool.mypy.overrides]]
-module = ["geopandas", "igraph", "networkx", "numpy", "scipy.*", "shapely.*"]
+module = ["geopandas", "igraph", "networkx", "numpy", "pyarrow.*", "scipy.*", "shapely.*"]
 ignore_missing_imports = true
