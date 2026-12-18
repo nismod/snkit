@@ -74,6 +74,15 @@ network. It differs from `add_component_ids`, which still works as before: the
 label of a component is the lowest `id` of its nodes, where `add_component_ids`
 numbers components from one in order of size.
 
+`snkit.network.match_through_nodes` and `merge_edges_through_nodes` merge
+edges through nodes that join only two edges, on a strict network. `merge_edges`
+still works as before. In place of its `by` option, filter or cut the chains
+that `match_through_nodes` returns before merging them. Attributes are reduced
+by a rule for each column, given as `reducers={"column": "rule"}`.
+
+A `Network` can be created as directed, with `directed=True`. The functions of
+snkit 1 do not read the setting, and the networks they return are undirected.
+
 ## Arrow and GeoParquet
 
 `Network` accepts Arrow tables as well as GeoDataFrames. `Network.nodes_arrow`

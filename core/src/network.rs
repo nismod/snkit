@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, UInt64Array};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Metadata as SchemaMetadata, Schema, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use geoarrow_array::array::{LineStringArray, PointArray};
 use geoarrow_array::GeoArrowArray;
@@ -11,7 +11,7 @@ use geoarrow_array::GeoArrowArray;
 use crate::geometry::{self, Dimension, Metadata};
 use crate::problems::Problems;
 use crate::table::Table;
-use crate::{components, construct, split, strict};
+use crate::{components, construct, merge, split, strict};
 
 /// The names of the columns that hold the topology of a network.
 pub(crate) const ID: &str = "id";
@@ -64,10 +64,17 @@ pub(crate) struct EdgeBatch {
 ///   neither does.
 /// - Nodes and edges have the same coordinate reference system.
 ///
+/// A network is undirected unless it is made directed with
+/// [`Network::with_directed`]. In a directed network each edge runs from its
+/// `from_id` node to its `to_id` node, and operations that follow edges
+/// respect that. Every edit gives a network that is directed as the one it
+/// was given.
+///
 /// The topology and geometry are held beside the attributes, which are every
 /// other column of the tables the network was made from.
 #[derive(Debug, Clone)]
 pub struct Network {
+    pub(crate) directed: bool,
     pub(crate) node_layout: Layout,
     pub(crate) nodes: Vec<NodeBatch>,
     pub(crate) edge_layout: Layout,
@@ -80,6 +87,30 @@ pub(crate) fn attributes_of(batch: &RecordBatch, skip: &[usize]) -> RecordBatch 
         .filter(|index| !skip.contains(index))
         .collect();
     batch.project(&kept).expect("the columns are those of the batch")
+}
+
+/// The metadata of a table without what it records, for pandas, of the
+/// columns named. A column whose type has changed would otherwise be read
+/// back as the type it had.
+pub(crate) fn forget_pandas_types(metadata: &SchemaMetadata, changed: &[&str]) -> SchemaMetadata {
+    let mut metadata = metadata.clone();
+    let Some(stored) = metadata.remove("pandas") else {
+        return metadata;
+    };
+    // if what is stored cannot be read, it is left out
+    if let Ok(serde_json::Value::Object(mut pandas)) = serde_json::from_str(&stored) {
+        if let Some(serde_json::Value::Array(columns)) = pandas.get_mut("columns") {
+            columns.retain(|column| {
+                let name = column.get("name").and_then(serde_json::Value::as_str);
+                !name.is_some_and(|name| changed.contains(&name))
+            });
+        }
+        metadata.insert(
+            "pandas".to_string(),
+            serde_json::Value::Object(pandas).to_string(),
+        );
+    }
+    metadata
 }
 
 /// Set an attribute column: in place of the column of that name, or after
@@ -96,10 +127,8 @@ pub(crate) fn with_attribute<'a>(
         Some(at) => fields[at] = Arc::new(field.clone()),
         None => fields.push(Arc::new(field.clone())),
     }
-    let schema = Arc::new(Schema::new_with_metadata(
-        fields,
-        layout.attributes.metadata().clone(),
-    ));
+    let metadata = forget_pandas_types(layout.attributes.metadata(), &[field.name()]);
+    let schema = Arc::new(Schema::new_with_metadata(fields, metadata));
     let batches = batches
         .zip(values)
         .map(|(batch, values)| {
@@ -190,6 +219,17 @@ impl Network {
     pub fn from_lines(lines: &Table) -> Result<Network, Problems> {
         let mut problems = Problems::new("the lines cannot form a network");
         construct::from_lines(lines, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Whether the edges have a direction.
+    pub fn directed(&self) -> bool {
+        self.directed
+    }
+
+    /// This network with its edges taken to have a direction, or not.
+    pub fn with_directed(mut self, directed: bool) -> Self {
+        self.directed = directed;
+        self
     }
 
     pub fn num_nodes(&self) -> usize {
@@ -317,5 +357,61 @@ impl Network {
     pub fn label_components(&self, column: &str) -> Result<Network, Problems> {
         let mut problems = Problems::new("the components cannot be labelled");
         components::label(self, column, &mut problems).ok_or(problems)
+    }
+
+    /// Find the chains of edges that can each merge into one edge: edges
+    /// joined end to end through nodes that join only two edges.
+    ///
+    /// A node is passed through if exactly two ends of edges meet it and they
+    /// are ends of two different edges. In a directed network one of the
+    /// edges must arrive at the node and the other leave it.
+    ///
+    /// The table has a row for each chain, as long as it can be: `nodes`, a
+    /// list of the ids of the nodes passed through, and `edges`, a list of
+    /// the ids of the edges, which has one more. Both are in order along the
+    /// chain, so `nodes[i]` joins `edges[i]` and `edges[i + 1]`. In a
+    /// directed network the chain runs as its edges do. In an undirected
+    /// network it runs as its edge with the lowest id does.
+    ///
+    /// Where the edges of a chain form a ring with no other edge joining it,
+    /// every node of the ring could be passed through. The node with the
+    /// lowest id is left, and the chain starts and ends there.
+    ///
+    /// The rows are in order of the lowest edge id of each chain. They can be
+    /// filtered and given to [`Network::merge_edges_through_nodes`].
+    pub fn through_nodes(&self) -> Table {
+        merge::through_nodes(self)
+    }
+
+    /// Merge each chain of edges listed in `chains` into one edge, and return
+    /// the new network, or every problem with the rows of `chains`.
+    ///
+    /// `chains` has the columns `nodes` and `edges`, each a list of ids, as
+    /// [`Network::through_nodes`] gives them: `nodes[i]` joins `edges[i]` and
+    /// `edges[i + 1]`, and joins no other edge. Other columns are ignored.
+    /// The rows are applied as given: nothing is searched for, and a chain
+    /// need not be as long as it could be.
+    ///
+    /// Each chain becomes one edge with a new id, in the row of whichever of
+    /// its edges came first in the table. Its line is the lines of its edges
+    /// one after another, in the order of the chain, with the vertex at each
+    /// node passed through kept once. In an undirected network a line is
+    /// reversed where the chain runs against it. No coordinate changes. The
+    /// nodes passed through are removed, with their attributes. Every other
+    /// node and edge keeps its row and id.
+    ///
+    /// Each attribute of the edges is reduced by its rule in `reducers`,
+    /// which pairs the name of a column with one of `first`, `last`, `min`,
+    /// `max`, `sum`, `mean`, `count`, `any`, `all`, `list` and `set`. A column
+    /// without a rule keeps its first value that is not null. A null is
+    /// skipped by every rule. `mean`, `count`, `list` and `set` change the
+    /// type of their column, for the edges that are not merged as well.
+    pub fn merge_edges_through_nodes(
+        &self,
+        chains: &Table,
+        reducers: &[(String, String)],
+    ) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the edges cannot be merged");
+        merge::merge_chains(self, chains, reducers, &mut problems).ok_or_else(|| problems.sorted())
     }
 }

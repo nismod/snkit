@@ -115,13 +115,13 @@ made by calling an operation.
 
 ### Three kinds of function
 
-| Kind | Takes | Returns |
+| Kind | Input | Output |
 | --- | --- | --- |
 | Constructor | Loose tables | A strict network, or an error that lists what failed |
 | Matcher | A network and options | A typed table of candidates |
 | Edit | A network and a table of edits | A new network |
 
-A matcher identifies candidates, such as pairs of nearby nodes. The caller
+A matcher identifies candidates, such as groups of nearby nodes. The caller
 can filter or change the table, or write one directly. An edit applies the
 rows it is given and does not repeat the search. The caller is responsible
 for deciding which edits to apply. snkit keeps no record of approvals or
@@ -136,6 +136,52 @@ nothing but the column it writes. The label of a component is the lowest ID of
 its nodes: it is distinct, it needs no numbering pass, it is the same at any
 thread count, and a component that an edit leaves alone keeps its label. Sizes
 and an ordering by size are left to the caller.
+
+### Kinds of match
+
+Each kind of match is a table with a fixed set of columns, and one edit
+applies it. The schema is the type: there is no wrapper class and no hidden
+tag, so a match can be filtered with any Arrow or data frame library, or
+written by hand. Columns the edit does not need are ignored, so a caller can
+join attributes on to filter by.
+
+A row is one whole change that can be applied or left out on its own, and it
+carries everything the edit needs to check it against the network. The edit
+checks every row, reports every row that does not fit, and applies nothing
+unless all fit. It reads the rows as given and holds no state between them.
+
+| Match | A row is | Columns | Edit |
+| --- | --- | --- | --- |
+| Shared vertices | a vertex of an edge, and the node there if any | `edge`, `vertex`, `node` | `split_edges_at_vertices` |
+| Through nodes | a chain of edges and the nodes between them | `nodes`, `edges` (lists, in order) | `merge_edges_through_nodes` |
+| Near nodes | a group of nodes and where to put them | `nodes`, `distances` (lists), `x`, `y`, `z` | `merge_nodes` |
+| Crossings (later) | two edges and where they cross | to be designed | split at a measure |
+| Nearest edge (later) | a node and a place on an edge | to be designed | split and link |
+
+Matchers are named `match_` and the kind. Each edit has a companion that
+returns its problems as a table.
+
+A matcher takes no option to leave candidates out by attribute. To merge
+edges only where a column agrees, the caller cuts the chains where it
+changes, which is a few lines on the lists. If that proves common, a filter
+can be pushed down into the matcher later.
+
+### Directed networks
+
+A network is undirected unless it is created as directed. The setting belongs
+to the network, is carried through every edit, and is stored with the edges
+in GeoParquet. It changes these things:
+
+- A chain passes through a node only where one edge arrives and the other
+  leaves, and it runs as its edges do. In an undirected network a chain runs
+  as its edge with the lowest ID does, and the lines of edges that run
+  against it are reversed when merged.
+- Components are weakly connected in both cases. Strongly connected
+  components would be a separate function.
+
+Splitting edges and merging nodes do not depend on it. A two-way road drawn
+as two opposed edges has two edges arriving and two leaving at each node, so
+a directed network does not merge it. That needs its own matcher.
 
 ### Tracing changes
 
@@ -158,14 +204,38 @@ keep that table.
 ### Attributes
 
 When features merge, each attribute column follows a rule. The default keeps
-the first non-null value. Other rules include `min`, `max`, `sum`, `mean`,
-`list` and `set`.
+the first non-null value. The rules, beside their nearest equivalents:
+
+| Rule | pandas `groupby` | SQL | Result |
+| --- | --- | --- | --- |
+| `first`, `last` | `first`, `last` | `ANY_VALUE`, `FIRST` in some | the type of the column |
+| `min`, `max` | `min`, `max` | `MIN`, `MAX` | the type of the column |
+| `sum` | `sum` | `SUM` | the type of the column |
+| `mean` | `mean` | `AVG` | 64-bit floating point |
+| `count` | `count` | `COUNT(column)` | unsigned integer |
+| `any`, `all` | `any`, `all` | `BOOL_OR`, `BOOL_AND` | true or false |
+| `list` | `agg(list)` | `ARRAY_AGG` | a list |
+| `set` | `unique` | `ARRAY_AGG(DISTINCT)` | a list, in the order first met |
 
 Nulls follow one rule for every reducer, in line with pandas and SQL
-aggregates: a null is skipped, and a group with no values gives null. Options
-can change this where a use needs it. The order of values in a `list` or
-`set` and the rounding of floating-point results may vary with the order of
-reduction.
+aggregates: a null is skipped, and a group with no values gives null. Where
+pandas and SQL differ, or differ from that rule:
+
+- The sum of no values is null, as in SQL. pandas gives zero.
+- `list` and `set` skip nulls, where `ARRAY_AGG` and `agg(list)` keep them. A
+  group with no values gives an empty list.
+- `sum` keeps the type of its column, and a sum of whole numbers that does
+  not fit is refused, not wrapped or widened.
+- `min` and `max` order a floating-point NaN after every number.
+
+A rule that changes the type of a column changes it for every feature, merged
+or not, so a table keeps one schema. A feature that is not merged has the
+value its rule gives a group of one.
+
+Not yet provided: `nunique` (`COUNT(DISTINCT)`), `median`, `std`, `var`,
+`prod`, the mode, joining text (`STRING_AGG`), and a mean weighted by length,
+which neither pandas nor SQL has and a network would use for speeds. Options
+to keep nulls can be added where a use needs them.
 
 ## Geometry and distance
 

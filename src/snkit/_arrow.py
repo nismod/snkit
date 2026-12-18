@@ -188,11 +188,28 @@ def _projjson(crs: Any) -> Optional[Dict[str, Any]]:
     return projjson
 
 
-def write_parquet(table: pa.Table, path: Path, geometry_types: List[str], **kwargs: Any) -> None:
+NETWORK_KEY = b"snkit"
+
+
+def network_metadata(table: pa.Table) -> Dict[str, Any]:
+    """What a table of edges says of its network, which `write_parquet` stored with it."""
+    stored = (table.schema.metadata or {}).get(NETWORK_KEY)
+    found: Dict[str, Any] = {} if stored is None else json.loads(stored)
+    return found
+
+
+def write_parquet(
+    table: pa.Table,
+    path: Path,
+    geometry_types: List[str],
+    network: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
+) -> None:
     """Write a table as a GeoParquet file, with geometry as WKB.
 
     ``geometry_types`` is what to state for the geometry column of the table:
-    the types it holds, or an empty list if they are not known.
+    the types it holds, or an empty list if they are not known. ``network``
+    is stored with the table, for `network_metadata` to read.
     """
     name = geometry_name(table)
     if any(_extension(field) not in (None, WKB) for field in table.schema):
@@ -211,5 +228,9 @@ def write_parquet(table: pa.Table, path: Path, geometry_types: List[str], **kwar
         geo = {"version": "1.0.0", "primary_column": name, "columns": columns}
         metadata = dict(table.schema.metadata or {})
         metadata[b"geo"] = json.dumps(geo).encode()
+        table = table.replace_schema_metadata(metadata)
+    if network is not None:
+        metadata = dict(table.schema.metadata or {})
+        metadata[NETWORK_KEY] = json.dumps(network).encode()
         table = table.replace_schema_metadata(metadata)
     pq.write_table(table, path, **kwargs)

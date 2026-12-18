@@ -6,11 +6,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{new_null_array, Array, ArrayRef, Float64Array, UInt32Array, UInt64Array};
-use arrow::compute::{cast, take};
+use arrow::array::{new_null_array, ArrayRef, Float64Array, UInt32Array, UInt64Array};
+use arrow::compute::take;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
+use crate::columns::{next_id, whole_numbers};
 use crate::geometry::{self, Lines, Place};
 use crate::network::{EdgeBatch, Layout, Network, NodeBatch};
 use crate::problems::Problems;
@@ -117,48 +118,6 @@ pub(crate) fn shared_vertices(network: &Network) -> Table {
     Table::from_batch(batch.expect("the columns have one length"))
 }
 
-/// Read a column of whole numbers that are not negative from the table of
-/// splits. Returns `None` if the table has no such column, or the column
-/// cannot be read, which is reported unless the column is `optional`.
-fn whole_numbers(
-    table: &Table,
-    name: &str,
-    optional: bool,
-    problems: &mut Problems,
-) -> Option<Vec<Option<u64>>> {
-    let Ok(index) = table.schema().index_of(name) else {
-        if !optional {
-            problems.whole(Some(SPLITS), format!("no '{name}' column"));
-        }
-        return None;
-    };
-    let data_type = table.schema().field(index).data_type();
-    if !data_type.is_integer() {
-        problems.whole(
-            Some(SPLITS),
-            format!("'{name}' must be whole numbers, found {data_type}"),
-        );
-        return None;
-    }
-    let mut values = Vec::with_capacity(table.num_rows());
-    for batch in table.batches() {
-        let given = batch.column(index);
-        // a number that does not fit, which is a negative one, comes out of the cast as null
-        let column = cast(given, &DataType::UInt64).expect("whole numbers can be cast");
-        let column = column
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .expect("cast to unsigned");
-        for (row, value) in column.iter().enumerate() {
-            if value.is_none() && given.is_valid(row) {
-                problems.row(SPLITS, &format!("a negative {name}"), values.len() as u64);
-            }
-            values.push(value);
-        }
-    }
-    Some(values)
-}
-
 /// One split asked for along an edge.
 #[derive(Clone, Copy)]
 struct Asked {
@@ -176,19 +135,13 @@ struct Cuts {
     found: bool,
 }
 
-/// The id after the largest in use, or `None` if there is none left.
-fn next_id<'a>(ids: impl Iterator<Item = &'a UInt64Array>) -> Option<u64> {
-    let largest = ids.filter_map(|ids| ids.values().iter().copied().max()).max();
-    largest.map_or(Some(0), |id| id.checked_add(1))
-}
-
 /// Read the table of splits and check every row against the network.
 /// Returns the splits by edge, in order along each line, or `None` if there
 /// is any problem.
 fn read_splits(network: &Network, splits: &Table, problems: &mut Problems) -> Option<HashMap<u64, Cuts>> {
-    let edge = whole_numbers(splits, "edge", false, problems);
-    let vertex = whole_numbers(splits, "vertex", false, problems);
-    let node = whole_numbers(splits, "node", true, problems);
+    let edge = whole_numbers(splits, "edge", SPLITS, false, problems);
+    let vertex = whole_numbers(splits, "vertex", SPLITS, false, problems);
+    let node = whole_numbers(splits, "node", SPLITS, true, problems);
     let (edge, vertex) = (edge?, vertex?);
     let mut asked: HashMap<u64, Cuts> = HashMap::new();
     for row in 0..edge.len() {
@@ -429,6 +382,7 @@ pub(crate) fn split_at_vertices(
         };
     }
     Some(Network {
+        directed: network.directed,
         node_layout,
         nodes,
         edge_layout: layout.clone(),

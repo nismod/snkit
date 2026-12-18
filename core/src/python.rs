@@ -71,12 +71,20 @@ struct PyNetwork {
 impl PyNetwork {
     /// Check that tables of nodes and edges form a network. Raises ValueError with every problem found.
     #[new]
-    fn new(py: Python<'_>, nodes: &Bound<'_, PyAny>, edges: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (nodes, edges, directed=false))]
+    fn new(
+        py: Python<'_>,
+        nodes: &Bound<'_, PyAny>,
+        edges: &Bound<'_, PyAny>,
+        directed: bool,
+    ) -> PyResult<Self> {
         let (nodes, edges) = (table_from(nodes)?, table_from(edges)?);
         let inner = py
             .detach(|| Network::from_tables(&nodes, &edges))
             .map_err(refused)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: inner.with_directed(directed),
+        })
     }
 
     /// Every problem that stops tables of nodes and edges from forming a network, as an Arrow C stream capsule.
@@ -94,10 +102,13 @@ impl PyNetwork {
     /// A network with an edge for each line and a node where lines start or end.
     /// Raises ValueError with every problem found.
     #[staticmethod]
-    fn from_lines(py: Python<'_>, lines: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (lines, directed=false))]
+    fn from_lines(py: Python<'_>, lines: &Bound<'_, PyAny>, directed: bool) -> PyResult<Self> {
         let lines = table_from(lines)?;
         let inner = py.detach(|| Network::from_lines(&lines)).map_err(refused)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: inner.with_directed(directed),
+        })
     }
 
     /// Every problem that stops lines from forming a network, as an Arrow C stream capsule.
@@ -124,6 +135,12 @@ impl PyNetwork {
             .detach(|| self.inner.edges(wkb))
             .map_err(PyValueError::new_err)?;
         stream(py, &table)
+    }
+
+    /// Whether the edges have a direction.
+    #[getter]
+    fn directed(&self) -> bool {
+        self.inner.directed()
     }
 
     #[getter]
@@ -179,6 +196,39 @@ impl PyNetwork {
             .detach(|| self.inner.label_components(column))
             .map_err(refused)?;
         Ok(Self { inner })
+    }
+
+    /// The chains of edges that can each merge into one edge, as an Arrow C stream capsule.
+    fn through_nodes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py.detach(|| self.inner.through_nodes());
+        stream(py, &table)
+    }
+
+    /// Merge each chain of edges listed into one edge, reducing each attribute by the rule
+    /// paired with its name. Raises ValueError with every problem found.
+    fn merge_edges_through_nodes(
+        &self,
+        py: Python<'_>,
+        chains: &Bound<'_, PyAny>,
+        reducers: Vec<(String, String)>,
+    ) -> PyResult<Self> {
+        let chains = table_from(chains)?;
+        let inner = py
+            .detach(|| self.inner.merge_edges_through_nodes(&chains, &reducers))
+            .map_err(refused)?;
+        Ok(Self { inner })
+    }
+
+    /// Every problem that stops these chains from being merged, as an Arrow C stream capsule.
+    fn merge_edges_problems<'py>(
+        &self,
+        py: Python<'py>,
+        chains: &Bound<'py, PyAny>,
+        reducers: Vec<(String, String)>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let chains = table_from(chains)?;
+        let merged = py.detach(|| self.inner.merge_edges_through_nodes(&chains, &reducers));
+        problems_of(py, merged, "the edges cannot be merged")
     }
 }
 

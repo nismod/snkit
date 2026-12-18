@@ -91,6 +91,12 @@ class Network:
     a consistent topology and returns a *strict* network, which the compiled
     core holds. Assigning a table to a strict network makes it loose again.
 
+    A network is undirected unless it is created as directed. In a directed
+    network each edge runs from its ``from_id`` node to its ``to_id`` node,
+    and the operations that follow edges respect that: `match_through_nodes`
+    passes through a node only where one edge arrives and the other leaves.
+    An edit returns a network that is directed as the one it was given.
+
     Parameters
     ----------
     nodes : geopandas.GeoDataFrame or Arrow table, optional
@@ -98,11 +104,14 @@ class Network:
         An Arrow table is any object with an ``__arrow_c_stream__`` method,
         such as a ``pyarrow.Table``. Its geometry column has a GeoArrow
         extension name, or is a binary column of WKB named ``geometry``.
+    directed : bool, default False
+        Whether the edges have a direction.
 
     """
 
-    def __init__(self, nodes: Optional[Any] = None, edges: Optional[Any] = None):
+    def __init__(self, nodes: Optional[Any] = None, edges: Optional[Any] = None, directed: bool = False):
         """ """
+        self._directed = directed
         self._core: Optional[_core.Network] = None
         self._tables: Dict[str, Any] = {"nodes": _arrow.to_table(nodes), "edges": _arrow.to_table(edges)}
 
@@ -110,6 +119,7 @@ class Network:
     def _strict(cls, core: _core.Network) -> Network:
         network = cls.__new__(cls)
         network._core = core
+        network._directed = core.directed
         network._tables = {}
         return network
 
@@ -171,6 +181,11 @@ class Network:
         return self._table("edges")
 
     @property
+    def directed(self) -> bool:
+        """Whether the edges have a direction. It is set when the network is created."""
+        return self._directed
+
+    @property
     def is_strict(self) -> bool:
         """Whether the network has been checked as strict. See `to_strict`."""
         return self._core is not None
@@ -222,18 +237,20 @@ class Network:
         """
         if self._core is not None:
             return self
-        return Network._strict(_core.Network(self._tables["nodes"], self._tables["edges"]))
+        return Network._strict(_core.Network(self._tables["nodes"], self._tables["edges"], self._directed))
 
     def __repr__(self) -> str:
+        directed = ", directed" if self._directed else ""
         if self._core is not None:
-            return f"<snkit.Network: {self._core.num_nodes} nodes, {self._core.num_edges} edges, strict>"
+            return f"<snkit.Network: {self._core.num_nodes} nodes, {self._core.num_edges} edges, strict{directed}>"
         nodes, edges = self._tables["nodes"].num_rows, self._tables["edges"].num_rows
-        return f"<snkit.Network: {nodes} nodes, {edges} edges, loose>"
+        return f"<snkit.Network: {nodes} nodes, {edges} edges, loose{directed}>"
 
     def copy(self) -> Network:
         """Return a Network with the same nodes and edges"""
         network = Network.__new__(Network)
         network._core, network._tables = self._core, dict(self._tables)
+        network._directed = self._directed
         return network
 
     def set_crs(
@@ -307,6 +324,9 @@ class Network:
     ) -> None:
         """Write nodes and edges to GeoParquet files, with geometry as WKB.
 
+        Whether the network is directed is stored in the file of edges, and
+        `read_parquet` reads it back.
+
         Any additional keyword arguments are passed through to `pyarrow.parquet.write_table`.
 
         Parameters
@@ -324,7 +344,8 @@ class Network:
             if self._core is not None:
                 held = self._table(which)
                 types = _arrow.strict_geometry_types(held.schema.field(_arrow.geometry_name(held)), which)
-            _arrow.write_parquet(self._table(which, wkb=True), path, types, **kwargs)
+            stored = {"directed": self._directed} if which == "edges" else None
+            _arrow.write_parquet(self._table(which, wkb=True), path, types, stored, **kwargs)
 
 
 def read_parquet(
@@ -335,7 +356,8 @@ def read_parquet(
     """Read nodes and edges from GeoParquet files.
 
     The files are read as Arrow and are not converted to GeoDataFrames. The
-    network is loose, as any new network is.
+    network is loose, as any new network is. It is directed if the file of
+    edges was written from a directed network by `Network.to_parquet`.
 
     Any additional keyword arguments are passed through to `pyarrow.parquet.read_table`.
 
@@ -346,13 +368,16 @@ def read_parquet(
     edges : path, optional
         File of edges. Without it the network has no edges.
     """
+    edge_table = None if edges is None else _arrow.read_parquet(edges, **kwargs)
+    directed = edge_table is not None and bool(_arrow.network_metadata(edge_table).get("directed", False))
     return Network(
         None if nodes is None else _arrow.read_parquet(nodes, **kwargs),
-        None if edges is None else _arrow.read_parquet(edges, **kwargs),
+        edge_table,
+        directed=directed,
     )
 
 
-def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
+def from_lines(lines: Any, geometry: Optional[str] = None, directed: bool = False) -> Network:
     """Construct a strict network from lines, joining lines that share an end.
 
     Each line becomes an edge, in the order given. A node is made at each
@@ -383,6 +408,8 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
         The name of the geometry column of an Arrow table. It is needed only
         when that column has no GeoArrow extension name and is not named
         ``geometry``.
+    directed : bool, default False
+        Whether the edges have a direction, which is that of their lines.
 
     Returns
     -------
@@ -414,7 +441,7 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
     >>> bool(network.edges.to_id[0] == network.edges.from_id[1])
     True
     """
-    return Network._strict(_core.Network.from_lines(_arrow.to_table(lines, geometry)))
+    return Network._strict(_core.Network.from_lines(_arrow.to_table(lines, geometry), directed))
 
 
 def line_problems(lines: Any, geometry: Optional[str] = None) -> Any:
@@ -567,6 +594,184 @@ def split_problems(network: Network, splits: Any) -> Any:
     """
     core = _strict_core(network, "splitting edges")
     return _arrow.from_stream(core.split_problems(_arrow.plain_table(splits)))
+
+
+def match_through_nodes(network: Network) -> Any:
+    """Find the chains of edges that can each merge into one edge, as a ``pyarrow.Table``.
+
+    A chain is edges joined end to end through nodes that join only two
+    edges. A node is passed through if exactly two ends of edges meet it and
+    they belong to two different edges. In a directed network one of the two
+    edges must also arrive at the node and the other leave it.
+
+    The table has a row for each chain, as long as it can be:
+
+    - ``nodes``: a list of the ``id`` of each node the chain passes through.
+    - ``edges``: a list of the ``id`` of each edge, which has one more.
+
+    Both are in order along the chain, so ``nodes[i]`` joins ``edges[i]`` and
+    ``edges[i + 1]``. In a directed network the chain runs as its edges do.
+    In an undirected network it runs as its edge with the lowest ``id`` does.
+
+    Where edges form a ring that nothing else joins, every node of the ring
+    could be passed through. The node with the lowest ``id`` is left, and the
+    chain starts and ends there, so merging it gives an edge that is a loop.
+
+    Each row is one merge. Filter the rows, or change them, and give them to
+    `merge_edges_through_nodes`. To stop a merge where an attribute changes,
+    cut the lists of a row there: see the example.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoDataFrame(
+    ...     {"lanes": [2, 2, 1]},
+    ...     geometry=[
+    ...         LineString([(0, 0), (1, 0)]),
+    ...         LineString([(1, 0), (2, 0)]),
+    ...         LineString([(2, 0), (3, 0)]),
+    ...     ],
+    ... )
+    >>> network = from_lines(lines)
+    >>> chains = match_through_nodes(network)
+    >>> chains.to_pylist()
+    [{'nodes': [1, 2], 'edges': [0, 1, 2]}]
+    >>> merge_edges_through_nodes(network, chains)
+    <snkit.Network: 2 nodes, 1 edges, strict>
+
+    To merge only edges with the same number of lanes, keep the nodes where
+    the edges on both sides agree, and cut each chain at the others:
+
+    >>> lanes = dict(zip(network.edges.id, network.edges.lanes))
+    >>> cut = []
+    >>> for chain in chains.to_pylist():
+    ...     nodes, edges = [], chain["edges"][:1]
+    ...     for node, edge in zip(chain["nodes"], chain["edges"][1:]):
+    ...         if lanes[edge] != lanes[edges[-1]]:
+    ...             cut.append({"nodes": nodes, "edges": edges})
+    ...             nodes, edges = [], [edge]
+    ...         else:
+    ...             nodes, edges = nodes + [node], edges + [edge]
+    ...     cut.append({"nodes": nodes, "edges": edges})
+    >>> cut = [chain for chain in cut if chain["nodes"]]
+    >>> cut
+    [{'nodes': [1], 'edges': [0, 1]}]
+    >>> merge_edges_through_nodes(network, pandas.DataFrame(cut))
+    <snkit.Network: 3 nodes, 2 edges, strict>
+    """
+    return _arrow.from_stream(_strict_core(network, "finding chains of edges").through_nodes())
+
+
+def _rules(reducers: Optional[Dict[str, str]]) -> List[Tuple[str, str]]:
+    return [] if reducers is None else [(str(column), str(rule)) for column, rule in reducers.items()]
+
+
+def merge_edges_through_nodes(network: Network, chains: Any, reducers: Optional[Dict[str, str]] = None) -> Network:
+    """Merge each chain of edges listed into one edge, and return the new network.
+
+    The rows are applied as given, and nothing is searched for. To merge
+    wherever a node joins only two edges, give the table from
+    `match_through_nodes`, filtered or changed as needed. A chain need not be
+    as long as it could be.
+
+    Each chain becomes one edge with a new ``id``, in the row of whichever of
+    its edges came first in the table. Its line is the lines of its edges one
+    after another in the order of the chain, with the vertex at each node
+    passed through kept once. In an undirected network a line is reversed
+    where the chain runs against it, with the Z and M of each vertex. No
+    coordinate changes. The nodes passed through are removed, with their
+    attributes. Every other node and edge keeps its row and ``id``.
+
+    Each column of the edges is reduced to one value by a rule:
+
+    - ``first`` (the default), ``last``: the first or last value along the chain.
+    - ``min``, ``max``: for numbers, text, dates and times, and true and false.
+    - ``sum``: for numbers. The column keeps its type, and a sum of whole
+      numbers that does not fit it is refused.
+    - ``mean``: for numbers. The column becomes 64-bit floating point.
+    - ``count``: how many values there are. The column becomes unsigned integers.
+    - ``any``, ``all``: for true and false.
+    - ``list``: every value, in order along the chain. The column becomes lists.
+    - ``set``: every distinct value, in the order first met. The column becomes lists.
+
+    A null is skipped by every rule, as in pandas and SQL. A chain with no
+    values in a column gives null, or an empty list, or a count of zero. A
+    rule that changes the type of a column changes it for every edge, so an
+    edge that is not merged has a list of its one value, or a count of one.
+
+    To trace a merged edge to the edges it was made from, keep an identifier
+    of your own in a column of the edges and reduce it with ``list``.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    chains : Arrow table or pandas.DataFrame
+        A row for each chain, with the columns ``nodes`` and ``edges``, each
+        a list of ``id`` values, as `match_through_nodes` gives them:
+        ``nodes[i]`` joins ``edges[i]`` and ``edges[i + 1]`` and no other
+        edge. Other columns are ignored.
+    reducers : dict, optional
+        The rule for a column of the edges, by its name.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, a row is not a chain of the network, a
+        node or edge is listed twice, or a rule cannot be applied to its
+        column. In a directed network the edges of a chain must run one after
+        another. The message lists every problem, and nothing is applied.
+        `merge_edges_problems` gives the row of each.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoDataFrame(
+    ...     {"way": ["a", "b"], "lanes": [2, 1]},
+    ...     geometry=[LineString([(0, 0), (1, 0)]), LineString([(2, 0), (1, 0)])],
+    ... )
+    >>> network = from_lines(lines)
+    >>> merged = merge_edges_through_nodes(
+    ...     network, match_through_nodes(network), reducers={"way": "list", "lanes": "min"}
+    ... )
+    >>> merged.edges_arrow.select(["id", "way", "lanes"]).to_pylist()
+    [{'id': 2, 'way': ['a', 'b'], 'lanes': 1}]
+    >>> merged.edges.geometry[0].wkt
+    'LINESTRING (0 0, 1 0, 2 0)'
+    """
+    core = _strict_core(network, "merging edges")
+    return Network._strict(core.merge_edges_through_nodes(_arrow.plain_table(chains), _rules(reducers)))
+
+
+def merge_edges_problems(network: Network, chains: Any, reducers: Optional[Dict[str, str]] = None) -> Any:
+    """List every problem that stops `merge_edges_through_nodes` from merging these chains, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``chains`` or ``reducers``), ``row`` (the number of the row of the
+    chains, from zero) and ``problem``. A problem with a whole table, or with
+    a rule, has a null ``row``. The table is empty if the chains can be merged.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    chains : Arrow table or pandas.DataFrame
+        The chains, as for `merge_edges_through_nodes`.
+    reducers : dict, optional
+        The rules, as for `merge_edges_through_nodes`.
+    """
+    core = _strict_core(network, "merging edges")
+    return _arrow.from_stream(core.merge_edges_problems(_arrow.plain_table(chains), _rules(reducers)))
 
 
 def label_components(network: Network, column: str = "component_id") -> Network:

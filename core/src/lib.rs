@@ -5,14 +5,17 @@
 //! network, and [`Network::from_lines`] constructs one from lines. Each
 //! returns every problem found, as [`Problems`], if the input is refused.
 
+mod columns;
 mod components;
 mod construct;
 pub mod geometry;
 mod graph;
+mod merge;
 mod network;
 mod problems;
 #[cfg(feature = "python")]
 mod python;
+mod reduce;
 mod split;
 mod strict;
 mod table;

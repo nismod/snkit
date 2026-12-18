@@ -110,6 +110,7 @@ pub(crate) fn from_lines(lines: &Table, problems: &mut Problems) -> Option<Netwo
     let attributes = no_attributes(&node_layout.attributes);
     let points = geometry::point_array(node_coords, node_layout.dimension, node_layout.metadata.clone());
     Some(Network {
+        directed: false,
         nodes: vec![NodeBatch {
             ids,
             points,
