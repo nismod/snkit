@@ -3,6 +3,10 @@
 After the split the network must be strict, each edge that was split must be
 exactly the sum of its pieces, everything else must be unchanged, and only
 the rows given may be applied.
+
+The pieces of an edge are found as a caller finds them: they are the edges
+whose ids are new, and they have the columns of their edge, which here
+include an identifier from the source.
 """
 
 import geopandas
@@ -29,7 +33,8 @@ def touching_lines(draw):
     m = draw(st.integers(0, 6))
     shapes = draw(st.lists(st.lists(corner, min_size=2, max_size=6), min_size=m, max_size=m))
     return geopandas.GeoDataFrame(
-        {"name": [f"road {i}" for i in range(m)], "lanes": np.arange(m, dtype="int64") % 3},
+        # 'way' stands for an identifier from the source, by which pieces are traced to their line
+        {"way": [f"way/{i}" for i in range(m)], "lanes": np.arange(m, dtype="int64") % 3},
         geometry=[LineString(shape) for shape in shapes],
         crs="EPSG:27700",
     )
@@ -59,21 +64,24 @@ def expected_shared(lines):
     ]
 
 
-def check_split(before, after, lineage, split_edges):
-    """Check a split network against the network it was made from."""
+def check_split(before, after, split_edges):
+    """Check a split network against the network it was made from.
+
+    `split_edges` has the id of an edge once for each split of it.
+    """
     assert after.is_strict
     assert snkit.Network(after.nodes_arrow, after.edges_arrow).problems() == []
 
     old_edges, new_edges = before.edges.set_index("id"), after.edges.set_index("id")
-    pieces = lineage.edges.to_pandas()
-    assert set(pieces["parent_id"]) == set(split_edges)
-    assert not set(pieces["id"]) & set(old_edges.index)
     assert new_edges.index.is_unique
+    # the edges that are new are the pieces, and the edges that are gone are those that were split
+    pieces = new_edges[~new_edges.index.isin(old_edges.index)]
+    assert set(old_edges.index) - set(new_edges.index) == set(split_edges)
 
     # each edge that was split is the sum of its pieces, in order, with its attributes
-    for parent, group in pieces.groupby("parent_id"):
-        parts = new_edges.loc[group["id"]]
-        whole = old_edges.loc[parent]
+    assert set(pieces["way"]) == set(old_edges.loc[list(set(split_edges)), "way"])
+    for way, parts in pieces.groupby("way", sort=False):
+        whole = old_edges[old_edges["way"] == way].iloc[0]
         joined = all_coordinates(parts.geometry)
         assert all(len(part) >= 2 for part in joined)
         assert all(a[-1] == b[0] for a, b in zip(joined, joined[1:]))
@@ -82,21 +90,18 @@ def check_split(before, after, lineage, split_edges):
         )
         assert (parts["to_id"].values[:-1] == parts["from_id"].values[1:]).all()
         assert (parts["from_id"].iloc[0], parts["to_id"].iloc[-1]) == (whole["from_id"], whole["to_id"])
-        assert (parts[["name", "lanes"]] == whole[["name", "lanes"]]).all().all()
-        assert len(parts) == sum(edge == parent for edge in split_edges) + 1
+        assert (parts["lanes"] == whole["lanes"]).all()
+        assert len(parts) == sum(edge == whole.name for edge in split_edges) + 1
 
     # every other edge is unchanged, and the pieces are where their edge was
     kept = [edge for edge in old_edges.index if edge not in set(split_edges)]
     assert_same_frame(new_edges.loc[kept], old_edges.loc[kept])
-    parent_of = dict(zip(pieces["id"], pieces["parent_id"]))
-    order = [parent_of.get(edge, edge) for edge in new_edges.index]
-    assert list(dict.fromkeys(order)) == list(old_edges.index)
+    assert list(dict.fromkeys(new_edges["way"])) == list(old_edges["way"])
 
     # the nodes are unchanged, with the new nodes after them at places of their own
     old_nodes, new_nodes = before.nodes, after.nodes
     assert_same_frame(new_nodes.iloc[: len(old_nodes)], old_nodes)
     added = new_nodes.iloc[len(old_nodes) :]
-    assert lineage.nodes.to_pylist() == [{"id": node, "parent_id": None} for node in sorted(added["id"])]
     assert not set(added["id"]) & set(old_nodes["id"])
     assert not added.geometry.duplicated().any()
 
@@ -124,9 +129,9 @@ def test_splitting_at_every_shared_vertex(lines, options):
     network = from_lines(to_arrow(lines, **options))
     shared = match_shared_vertices(network)
 
-    split, lineage = split_edges_at_vertices(network, shared)
+    split = split_edges_at_vertices(network, shared)
 
-    check_split(network, split, lineage, shared["edge"].to_pylist())
+    check_split(network, split, shared["edge"].to_pylist())
     # nothing is left to split, and a second split changes nothing
     assert match_shared_vertices(split).num_rows == 0
     # the lines now join wherever they share a vertex
@@ -141,9 +146,9 @@ def test_only_the_rows_given_are_applied(lines, data):
     keep = data.draw(st.lists(st.booleans(), min_size=shared.num_rows, max_size=shared.num_rows))
     chosen = shared.filter(pa.array(keep, pa.bool_()))
 
-    split, lineage = split_edges_at_vertices(network, chosen)
+    split = split_edges_at_vertices(network, chosen)
 
-    check_split(network, split, lineage, chosen["edge"].to_pylist())
+    check_split(network, split, chosen["edge"].to_pylist())
     assert len(split.edges) == len(network.edges) + chosen.num_rows
 
 
@@ -151,10 +156,9 @@ def test_only_the_rows_given_are_applied(lines, data):
 def test_no_splits_leave_the_network_as_it_is(lines):
     network = from_lines(lines)
     none = match_shared_vertices(network).slice(0, 0)
-    same, lineage = split_edges_at_vertices(network, none)
+    same = split_edges_at_vertices(network, none)
     assert same.is_strict
     assert same.nodes_arrow.equals(network.nodes_arrow) and same.edges_arrow.equals(network.edges_arrow)
-    assert lineage.nodes.num_rows == 0 and lineage.edges.num_rows == 0
 
 
 def crossroads():
@@ -181,7 +185,7 @@ def test_a_junction_and_a_side_road():
         {"edge": 1, "vertex": 1, "node": None, "x": 1.0, "y": 0.0},
     ]
 
-    split, lineage = split_edges_at_vertices(network, shared)
+    split = split_edges_at_vertices(network, shared)
     assert repr(split) == "<snkit.Network: 7 nodes, 6 edges, strict>"
     edges = split.edges
     assert edges["name"].tolist() == ["high street"] * 3 + ["bridge road"] * 2 + ["side road"]
@@ -190,8 +194,8 @@ def test_a_junction_and_a_side_road():
     new_node = int(split.nodes["id"].iloc[-1])
     assert edges["to_id"][0] == edges["from_id"][1] == edges["to_id"][3] == edges["from_id"][4] == new_node
     assert edges["to_id"][1] == edges["from_id"][2] == side_road_start
-    assert lineage.nodes.to_pylist() == [{"id": new_node, "parent_id": None}]
-    assert lineage.edges["parent_id"].to_pylist() == [0, 0, 0, 1, 1]
+    # the new node is the one whose id the network did not have, and it has no attributes
+    assert set(split.nodes["id"]) - set(network.nodes["id"]) == {new_node}
 
 
 def test_rows_can_be_filtered_with_the_attributes_of_the_edges():
@@ -201,27 +205,27 @@ def test_rows_can_be_filtered_with_the_attributes_of_the_edges():
     bridges = network.edges.loc[network.edges["bridge"], "id"]
     chosen = shared.filter(pc.invert(pc.is_in(shared["edge"], pa.array(bridges))))
 
-    split, lineage = split_edges_at_vertices(network, chosen)
+    split = split_edges_at_vertices(network, chosen)
     assert split.edges["name"].tolist() == ["high street"] * 3 + ["bridge road", "side road"]
     # the bridge is whole and still shares a vertex with the high street
     assert match_shared_vertices(split)["edge"].to_pylist() == [1]
 
     # the same choice made with pandas
     frame = shared.to_pandas(types_mapper=pandas.ArrowDtype)
-    by_pandas, _ = split_edges_at_vertices(network, frame[~frame["edge"].isin(bridges)])
+    by_pandas = split_edges_at_vertices(network, frame[~frame["edge"].isin(bridges)])
     assert by_pandas.edges_arrow.equals(split.edges_arrow)
 
 
 def test_a_split_can_be_written_by_hand_or_have_its_node_removed():
     network = crossroads()
     # split only the side road junction, and do not join the pieces to the side road
-    split, lineage = split_edges_at_vertices(network, pandas.DataFrame({"edge": [0], "vertex": [2]}))
+    split = split_edges_at_vertices(network, pandas.DataFrame({"edge": [0], "vertex": [2]}))
     assert len(split.nodes) == len(network.nodes) + 1
     at_junction = split.nodes[split.nodes.geometry.x.eq(2) & split.nodes.geometry.y.eq(0)]
     assert len(at_junction) == 2
 
     named = pandas.DataFrame({"edge": [0], "vertex": [2], "node": [int(network.edges["from_id"][2])]})
-    joined, _ = split_edges_at_vertices(network, named)
+    joined = split_edges_at_vertices(network, named)
     assert len(joined.nodes) == len(network.nodes)
 
 
@@ -263,6 +267,6 @@ def test_lines_at_different_heights_do_not_share_a_vertex():
     assert shared.to_pylist() == [
         {"edge": 0, "vertex": 1, "node": int(network.edges["to_id"][2]), "x": 1.0, "y": 0.0, "z": 0.0}
     ]
-    split, _ = split_edges_at_vertices(network, shared)
+    split = split_edges_at_vertices(network, shared)
     assert split.is_strict and len(split.edges) == 4
     assert split.edges.geometry.has_z.all()

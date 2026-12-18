@@ -149,21 +149,13 @@ impl PyNetwork {
         )
     }
 
-    /// Split edges at the vertices listed. Returns the network and the lineage of its nodes and edges.
-    fn split_edges_at_vertices<'py>(
-        &self,
-        py: Python<'py>,
-        splits: &Bound<'py, PyAny>,
-    ) -> PyResult<(Self, Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
+    /// Split edges at the vertices listed.
+    fn split_edges_at_vertices(&self, py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
         let splits = table_from(Some(splits), None)?;
-        let (inner, lineage) = py
+        let inner = py
             .detach(|| self.inner.split_edges_at_vertices(&splits))
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok((
-            Self { inner },
-            stream(py, &lineage.nodes)?,
-            stream(py, &lineage.edges)?,
-        ))
+        Ok(Self { inner })
     }
 
     /// Every problem that stops this network from being strict, as an Arrow C stream capsule.

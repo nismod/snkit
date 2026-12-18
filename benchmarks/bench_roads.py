@@ -110,7 +110,7 @@ def main():
     network = timed("from_lines_s", lambda: from_lines(lines, geometry=geometry))
     joined_at_ends = (network.nodes_arrow.num_rows, network.edges_arrow.num_rows)
     shared = timed("match_shared_vertices_s", lambda: match_shared_vertices(network))
-    network, _ = timed("split_edges_at_vertices_s", lambda: split_edges_at_vertices(network, shared))
+    network = timed("split_edges_at_vertices_s", lambda: split_edges_at_vertices(network, shared))
     edges = timed("edges_to_arrow_s", lambda: network.edges_arrow)
     nodes = network.nodes_arrow
     if args.frames:

@@ -7,7 +7,7 @@ import multiprocessing
 import os
 import warnings
 from functools import partial
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import geopandas
 import numpy as np
@@ -415,24 +415,6 @@ def line_problems(lines: Any, geometry: Optional[str] = None) -> Any:
     return _arrow.from_stream(_core.Network.line_problems(table, geometry or active_geometry))
 
 
-class Lineage(NamedTuple):
-    """How the nodes and edges of a result relate to those of the network it was made from.
-
-    Each of ``nodes`` and ``edges`` is a ``pyarrow.Table`` with the columns
-    ``id``, of a node or edge of the result, and ``parent_id``, of the node or
-    edge of the input that it came from. A new feature that came from nothing
-    has a null ``parent_id``. A feature of the input that appears as a
-    ``parent_id`` under another ``id`` was replaced by the features listed for
-    it.
-
-    A feature that is not listed is unchanged: it is in both networks with
-    the same id.
-    """
-
-    nodes: Any
-    edges: Any
-
-
 def match_shared_vertices(network: Network) -> Any:
     """Find vertices along edges that are at the same place as another vertex, as a ``pyarrow.Table``.
 
@@ -468,17 +450,14 @@ def match_shared_vertices(network: Network) -> Any:
     >>> shared = match_shared_vertices(network)
     >>> shared.select(["edge", "vertex", "x", "y"]).to_pylist()
     [{'edge': 0, 'vertex': 1, 'x': 1.0, 'y': 0.0}]
-    >>> split, lineage = split_edges_at_vertices(network, shared)
-    >>> split
+    >>> split_edges_at_vertices(network, shared)
     <snkit.Network: 4 nodes, 3 edges, strict>
-    >>> lineage.edges.to_pylist()
-    [{'id': 2, 'parent_id': 0}, {'id': 3, 'parent_id': 0}]
     """
     return _arrow.from_stream(network._core.shared_vertices())
 
 
-def split_edges_at_vertices(network: Network, splits: Any) -> Tuple[Network, Lineage]:
-    """Split edges at the vertices listed, and return the new network with its lineage.
+def split_edges_at_vertices(network: Network, splits: Any) -> Network:
+    """Split edges at the vertices listed, and return the new network.
 
     The rows are applied as given, and nothing is searched for. To split
     where edges share a vertex, give the table from `match_shared_vertices`,
@@ -493,6 +472,11 @@ def split_edges_at_vertices(network: Network, splits: Any) -> Tuple[Network, Lin
     Where a split names a node, the pieces join at that node. Where it names
     none, a new node is made, with a new ``id`` and no attributes. Splits
     without a node that are at one place share one new node.
+
+    To trace a piece to the edge it was cut from, keep an identifier of your
+    own in a column of the edges, since every piece has the columns of its
+    edge. The nodes and edges that are new are those whose ``id`` the network
+    did not have before.
 
     Parameters
     ----------
@@ -511,8 +495,6 @@ def split_edges_at_vertices(network: Network, splits: Any) -> Tuple[Network, Lin
     -------
     Network
         A strict network.
-    Lineage
-        The pieces of each edge that was split, and the new nodes.
 
     Raises
     ------
@@ -522,8 +504,7 @@ def split_edges_at_vertices(network: Network, splits: Any) -> Tuple[Network, Lin
         the vertex, or the same vertex twice. Nothing is applied.
     """
     table, _ = _arrow.to_arrow(splits)
-    core, nodes, edges = network._core.split_edges_at_vertices(table)
-    return Network._wrap(core), Lineage(_arrow.from_stream(nodes), _arrow.from_stream(edges))
+    return Network._wrap(network._core.split_edges_at_vertices(table))
 
 
 def drop_zm(table: Any, z: bool = True, m: bool = True, geometry: Optional[str] = None) -> Any:

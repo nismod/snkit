@@ -141,13 +141,6 @@ fn splits(rows: &[(u64, u32, Option<u64>)]) -> Table {
     Table::try_new(schema, vec![batch], None).unwrap()
 }
 
-fn pairs(table: &Table) -> Vec<(u64, Option<u64>)> {
-    ids(table, "id")
-        .into_iter()
-        .zip(unsigned(table, "parent_id"))
-        .collect()
-}
-
 fn assert_strict(network: &Network) {
     assert!(network.is_strict());
     // the check of a loose network does not depend on how this one was made
@@ -170,7 +163,7 @@ fn a_side_road_splits_the_road_it_meets() {
     let shared = network.shared_vertices().unwrap();
     assert_eq!(found(&shared), [(0, 1, Some(start_of_b))]);
 
-    let (split, lineage) = network.split_edges_at_vertices(&shared).unwrap();
+    let split = network.split_edges_at_vertices(&shared).unwrap();
     assert_strict(&split);
     // a is replaced by two pieces where it was; b and c keep their rows and ids
     assert_eq!(names(split.edges()), ["a", "a", "b", "c"]);
@@ -190,8 +183,6 @@ fn a_side_road_splits_the_road_it_meets() {
     );
     // no node was needed
     assert_eq!(ids(split.nodes(), "id"), ids(network.nodes(), "id"));
-    assert_eq!(pairs(&lineage.edges), [(3, Some(0)), (4, Some(0))]);
-    assert_eq!(pairs(&lineage.nodes), []);
     // nothing is left to split
     assert_eq!(split.shared_vertices().unwrap().num_rows(), 0);
 }
@@ -205,7 +196,7 @@ fn roads_that_cross_at_a_vertex_share_a_new_node() {
     let shared = network.shared_vertices().unwrap();
     assert_eq!(found(&shared), [(0, 1, None), (1, 1, None)]);
 
-    let (split, lineage) = network.split_edges_at_vertices(&shared).unwrap();
+    let split = network.split_edges_at_vertices(&shared).unwrap();
     assert_strict(&split);
     assert_eq!(names(split.edges()), ["a", "a", "b", "b"]);
     let new_node = 4;
@@ -214,17 +205,14 @@ fn roads_that_cross_at_a_vertex_share_a_new_node() {
     assert_eq!(ids(split.edges(), "from_id")[1], new_node);
     assert_eq!(ids(split.edges(), "to_id")[2], new_node);
     assert_eq!(ids(split.edges(), "from_id")[3], new_node);
-    assert_eq!(pairs(&lineage.nodes), [(new_node, None)]);
-    assert_eq!(
-        pairs(&lineage.edges),
-        [(2, Some(0)), (3, Some(0)), (4, Some(1)), (5, Some(1))]
-    );
+    // the pieces have ids that the network did not have, in the order of their edges
+    assert_eq!(ids(split.edges(), "id"), [2, 3, 4, 5]);
 
     // with one row left out, only that edge is split, and the other passes through
-    let (split, lineage) = network.split_edges_at_vertices(&splits(&[(1, 1, None)])).unwrap();
+    let split = network.split_edges_at_vertices(&splits(&[(1, 1, None)])).unwrap();
     assert_strict(&split);
     assert_eq!(names(split.edges()), ["a", "b", "b"]);
-    assert_eq!(pairs(&lineage.edges), [(2, Some(1)), (3, Some(1))]);
+    assert_eq!(ids(split.edges(), "id"), [0, 2, 3]);
     assert_eq!(found(&split.shared_vertices().unwrap()), [(0, 1, Some(4))]);
 }
 
@@ -234,10 +222,9 @@ fn no_splits_leave_the_network_as_it_is() {
         2,
         &[&[0.0, 0.0, 1.0, 1.0, 2.0, 2.0], &[0.0, 2.0, 1.0, 1.0, 2.0, 0.0]],
     );
-    let (same, lineage) = network.split_edges_at_vertices(&splits(&[])).unwrap();
+    let same = network.split_edges_at_vertices(&splits(&[])).unwrap();
     assert_eq!(same.edges().batches(), network.edges().batches());
     assert_eq!(same.nodes().batches(), network.nodes().batches());
-    assert_eq!((lineage.nodes.num_rows(), lineage.edges.num_rows()), (0, 0));
 }
 
 #[test]
@@ -249,7 +236,7 @@ fn an_edge_that_meets_itself_is_split_there() {
     let shared = network.shared_vertices().unwrap();
     // the ends of the ring are at one place, and are ends, so the ring is not split
     assert_eq!(found(&shared), [(0, 1, None), (0, 4, None)]);
-    let (split, _) = network.split_edges_at_vertices(&shared).unwrap();
+    let split = network.split_edges_at_vertices(&shared).unwrap();
     assert_strict(&split);
     assert_eq!(names(split.edges()), ["a", "a", "a", "b"]);
     // both splits are at one place, so the loop starts and ends at one new node
@@ -271,7 +258,7 @@ fn vertices_that_follow_one_another_at_one_place_count_once() {
     );
     let shared = network.shared_vertices().unwrap();
     assert_eq!(found(&shared), [(0, 1, Some(ids(network.edges(), "from_id")[1]))]);
-    let (split, _) = network.split_edges_at_vertices(&shared).unwrap();
+    let split = network.split_edges_at_vertices(&shared).unwrap();
     assert_strict(&split);
     // every vertex is kept: the repeated one goes to the second piece
     assert_eq!(
@@ -304,7 +291,7 @@ fn z_keeps_vertices_apart_and_m_does_not() {
         .downcast_ref::<Float64Array>()
         .unwrap();
     assert_eq!(z.values(), &[5.0, 5.0]);
-    let (split, _) = network.split_edges_at_vertices(&shared).unwrap();
+    let split = network.split_edges_at_vertices(&shared).unwrap();
     assert_strict(&split);
     // each piece keeps the measures of its edge
     assert_eq!(
@@ -409,7 +396,7 @@ fn signed_whole_numbers_are_taken_and_a_named_node_joins_the_pieces() {
         vec![RecordBatch::try_new(schema.clone(), columns).unwrap()],
         None,
     );
-    let (split, _) = network.split_edges_at_vertices(&table.unwrap()).unwrap();
+    let split = network.split_edges_at_vertices(&table.unwrap()).unwrap();
     assert_strict(&split);
     assert_eq!(ids(split.edges(), "to_id")[0], start_of_b as u64);
 

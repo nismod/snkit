@@ -94,7 +94,7 @@ made by calling an operation.
 | --- | --- | --- |
 | Constructor | Loose tables | A strict network, or an error that lists what failed |
 | Matcher | A network and options | A typed table of candidates |
-| Edit | A network and a table of edits | A new network and its lineage |
+| Edit | A network and a table of edits | A new network |
 
 A matcher identifies candidates, such as pairs of nearby nodes. The caller
 can filter or change the table, or write one directly. An edit applies the
@@ -105,13 +105,23 @@ revisions.
 A convenience function that searches and applies in one call is a named
 sequence of these functions with documented defaults.
 
-### Lineage
+### Tracing changes
 
-Every edit returns lineage. Each ID in the result maps to the input IDs it
-came from, or is marked as new. Each input ID is either mapped or marked as
-removed. Lineage lists only what changed: a node or edge that it does not
-list is in both networks with the same ID. Callers can compose the lineage of successive edits to trace a
-result back to its source.
+An edit returns the new network and nothing else. snkit keeps no record of
+how the nodes and edges of a result relate to those of its input. Two rules
+let a caller work that out:
+
+- **Attributes are carried through.** An edit that splits an edge copies its
+  columns to each piece. An edit that merges features reduces each column by
+  its rule. To trace results to the source data, keep an identifier from the
+  source in a column, and when merging reduce it with `list` or `set`.
+- **Untouched features keep their IDs.** A node or edge that an edit does not
+  change keeps its row and its ID. The new features of a result are those
+  whose IDs the input did not have, and the removed features are those whose
+  IDs the result does not have.
+
+The table of edits records what was asked for, and a caller who needs it can
+keep that table.
 
 ### Attributes
 
@@ -222,7 +232,8 @@ Correctness rests on:
 - **Invariants**, checked by property tests on generated networks:
   - A strict network satisfies its invariants after every constructor and
     edit.
-  - Lineage accounts for every input ID and every output ID.
+  - An edit carries every attribute column through, and a node or edge that
+    it does not change keeps its row and ID.
   - An edit applies exactly the rows it is given, and an empty table of edits
     returns an equal network.
   - The result is the same at any thread count.
@@ -271,8 +282,9 @@ Step 2 is a matcher and an edit. `snkit.network.match_shared_vertices` lists
 each vertex along an edge that is at the same place as another vertex, with
 the edge, the position of the vertex along its line, the node already at that
 place if there is one, and the coordinates. `snkit.network.split_edges_at_vertices`
-splits the edges at the rows it is given. Pieces take new IDs and the
-attributes of their edge, and every other edge and node keeps its row and ID.
+splits the edges at the rows it is given and returns the new network. Pieces
+take new IDs and the attributes of their edge, and every other edge and node
+keeps its row and ID.
 Splits at one place share a node: the node named in the row, or else one new
 node.
 
@@ -287,7 +299,7 @@ the multimodal pipeline, and follow later.
   `nodes` and `edges` accessors, and property tests of the strict
   invariants. This step adds no operations.
 - Add the steps of the first pipeline, one pull request for each. Each
-  includes lineage, the invariant tests and a benchmark that reports
+  includes the invariant tests and a benchmark that reports
   conversion time separately from operation time.
 - Run the pipeline in memory on one large country, then on all of Africa,
   and record peak memory.
@@ -304,7 +316,7 @@ The Rust crate is not published separately until the model is stable.
   or an out-of-core backend should replace them when memory is limited.
 - Which compute backends to support, and the examples that motivate each.
 - If and how to partition a continental network and stitch the result, including
-  how lineage and IDs compose across partitions.
+  how IDs are reconciled across partitions.
 - What geodesic distance costs compared with planar distance at scale.
 - How precisely to handle edges that cross the antimeridian and data near the poles.
 - Whether sharing unchanged buffers between successive network values is

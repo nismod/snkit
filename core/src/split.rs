@@ -12,7 +12,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
 use crate::geometry::{self, Dimensions};
-use crate::network::{Lineage, Network, Table};
+use crate::network::{Network, Table};
 
 /// A place as a key: X and Y, and Z if there is one. Negative zero equals
 /// zero, so the two have one key.
@@ -228,20 +228,6 @@ fn largest_id(table: &Table) -> Option<u64> {
         .max()
 }
 
-fn lineage_table(mut pairs: Vec<(u64, Option<u64>)>) -> Table {
-    pairs.sort_unstable();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt64, false),
-        Field::new("parent_id", DataType::UInt64, true),
-    ]));
-    let columns: Vec<ArrayRef> = vec![
-        Arc::new(UInt64Array::from_iter_values(pairs.iter().map(|pair| pair.0))),
-        Arc::new(UInt64Array::from_iter(pairs.iter().map(|pair| pair.1))),
-    ];
-    let batch = RecordBatch::try_new(schema.clone(), columns).expect("the columns have one length");
-    Table::from_parts(schema, vec![batch], None)
-}
-
 /// Split edges at the vertices listed in `splits`.
 ///
 /// The network must be strict. `splits` has the columns `edge`, the id of an
@@ -253,10 +239,7 @@ fn lineage_table(mut pairs: Vec<(u64, Option<u64>)>) -> Table {
 /// ids and the attributes of the edge. An edge without a split keeps its
 /// row. Where no node is named, a new node is made. Splits without a node
 /// that are at one place share one new node.
-pub(crate) fn split_at_vertices(
-    network: &Network,
-    splits: &Table,
-) -> Result<(Table, Table, Lineage), String> {
+pub(crate) fn split_at_vertices(network: &Network, splits: &Table) -> Result<(Table, Table), String> {
     let (nodes, edges) = (network.nodes(), network.edges());
     let edge = whole_numbers(splits, "edge")?.ok_or("splits: no 'edge' column")?;
     let vertex = whole_numbers(splits, "vertex")?.ok_or("splits: no 'vertex' column")?;
@@ -309,8 +292,7 @@ pub(crate) fn split_at_vertices(
     let line_field = edges.schema().field(line_index);
     let mut new_node_at: HashMap<Place, u64> = HashMap::new();
     let mut new_node_coords: Vec<f64> = Vec::new();
-    let mut node_lineage = Vec::new();
-    let mut edge_lineage = Vec::new();
+    let mut new_node_ids = Vec::new();
     let mut batches = Vec::with_capacity(edges.batches().len());
     let mut found_edges = 0;
     for batch in edges.batches() {
@@ -374,14 +356,13 @@ pub(crate) fn split_at_vertices(
                             new_node_at.insert(at, node);
                             let numbers = lines.vertex(row, cut.vertex as usize);
                             new_node_coords.extend_from_slice(&numbers[..lines.place_size]);
-                            node_lineage.push((node, None));
+                            new_node_ids.push(node);
                             node
                         }
                     },
                 };
                 let piece = next_edge.ok_or("there is no id left for a new edge")?;
                 next_edge = piece.checked_add(1);
-                edge_lineage.push((piece, Some(id)));
                 rows.push(row as u32);
                 new_ids.push(piece);
                 new_from.push(piece_from);
@@ -395,7 +376,6 @@ pub(crate) fn split_at_vertices(
             }
             let piece = next_edge.ok_or("there is no id left for a new edge")?;
             next_edge = piece.checked_add(1);
-            edge_lineage.push((piece, Some(id)));
             rows.push(row as u32);
             new_ids.push(piece);
             new_from.push(piece_from);
@@ -434,7 +414,7 @@ pub(crate) fn split_at_vertices(
     let new_edges = Table::from_parts(edges.schema().clone(), batches, Some(line_index));
 
     // the nodes, with the new nodes after them
-    let new_nodes = if node_lineage.is_empty() {
+    let new_nodes = if new_node_ids.is_empty() {
         nodes.clone()
     } else {
         if node_dimensions.has_m() {
@@ -466,23 +446,17 @@ pub(crate) fn split_at_vertices(
             let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec());
             batches.push(batch.map_err(|error| error.to_string())?);
         }
-        let count = node_lineage.len();
+        let count = new_node_ids.len();
         let mut columns: Vec<ArrayRef> = schema
             .fields()
             .iter()
             .map(|field| new_null_array(field.data_type(), count))
             .collect();
-        columns[id_index] = Arc::new(UInt64Array::from_iter_values(
-            node_lineage.iter().map(|pair| pair.0),
-        ));
+        columns[id_index] = Arc::new(UInt64Array::from_iter_values(new_node_ids));
         columns[point_index] = geometry::point_array(new_node_coords, node_dimensions);
         batches.push(RecordBatch::try_new(schema.clone(), columns).map_err(|error| error.to_string())?);
         Table::from_parts(schema, batches, Some(point_index))
     };
 
-    let lineage = Lineage {
-        nodes: lineage_table(node_lineage),
-        edges: lineage_table(edge_lineage),
-    };
-    Ok((new_nodes, new_edges, lineage))
+    Ok((new_nodes, new_edges))
 }

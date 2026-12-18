@@ -14,4 +14,4 @@ mod report;
 mod split;
 mod strict;
 
-pub use network::{InvalidLines, Lineage, Network, NotStrict, Refused, Table};
+pub use network::{InvalidLines, Network, NotStrict, Refused, Table};
