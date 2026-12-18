@@ -24,9 +24,3 @@ python = ["dep:pyo3"]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-
-[dev-dependencies]
-geo-traits = "0.3"
-proptest = "1"
-wkb = "0.9"
-wkt = { version = "0.14", default-features = false }
