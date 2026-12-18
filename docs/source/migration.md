@@ -39,6 +39,16 @@ network.nodes = nodes
 
 A network no longer follows later changes to a GeoDataFrame it was created from.
 
+Each access to `network.nodes` or `network.edges` converts the table again. Code
+that uses a table more than once, above all inside a loop, should read it into a
+variable first:
+
+```python
+edges = network.edges
+for node_id in node_ids:
+    touching = edges[(edges.from_id == node_id) | (edges.to_id == node_id)]
+```
+
 `Network.set_crs` and `Network.to_crs` still change the network.
 
 ## Loose and strict networks

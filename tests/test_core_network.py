@@ -108,6 +108,14 @@ def test_changing_a_returned_frame_does_not_change_the_network(frames):
     assert_same_frame(network.edges, edges_before)
 
 
+def test_each_access_builds_a_new_frame(frames):
+    network = snkit.Network(*frames)
+    first, second = network.edges, network.edges
+    assert first is not second
+    first["lanes"] = 0
+    assert second["lanes"].tolist() == [2, 4]
+
+
 def test_assigning_a_table_changes_the_network(frames):
     nodes, edges = frames
     network = snkit.Network(nodes, edges)
