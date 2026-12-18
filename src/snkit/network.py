@@ -569,6 +569,56 @@ def split_problems(network: Network, splits: Any) -> Any:
     return _arrow.from_stream(core.split_problems(_arrow.plain_table(splits)))
 
 
+def label_components(network: Network, column: str = "component_id") -> Network:
+    """Label the connected component of each node and edge, and return the new network.
+
+    Two nodes are in one component if a path of edges joins them, whichever
+    way the edges run. The label is written to a column of both the nodes and
+    the edges, as an unsigned 64-bit integer.
+
+    The label of a component is the lowest ``id`` of its nodes. A node with no
+    edges is a component of its own, labelled with its ``id``. Labels are
+    therefore distinct, and a component keeps its label for as long as it
+    keeps its lowest node, but they are not numbered from one and say nothing
+    of size. To count the nodes of each component, use
+    ``network.nodes[column].value_counts()``.
+
+    A column that already has the name is replaced, so the labels can be
+    written again after an edit. Nothing else changes.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    column : str, default 'component_id'
+        The name of the column to write.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, or the column is named ``id``,
+        ``from_id``, ``to_id`` or as a geometry column.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoSeries(
+    ...     [LineString([(0, 0), (1, 0)]), LineString([(1, 0), (1, 1)]), LineString([(5, 5), (6, 5)])]
+    ... )
+    >>> network = label_components(from_lines(lines))
+    >>> network.edges.component_id.tolist()
+    [0, 0, 3]
+    >>> network.nodes.component_id.tolist()
+    [0, 0, 0, 3, 3]
+    """
+    return Network._strict(_strict_core(network, "labelling components").label_components(column))
+
+
 def _strict_core(network: Network, doing: str) -> _core.Network:
     """The core of a strict network, or an error that says what needs one."""
     if network._core is None:

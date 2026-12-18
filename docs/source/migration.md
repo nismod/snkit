@@ -69,6 +69,11 @@ unsigned 64-bit integers.
 lines where their ends are exactly equal and assigns the IDs itself, so the
 lines must not already have a column named `id`, `from_id` or `to_id`.
 
+`snkit.network.label_components` labels the connected components of a strict
+network. It differs from `add_component_ids`, which still works as before: the
+label of a component is the lowest `id` of its nodes, where `add_component_ids`
+numbers components from one in order of size.
+
 ## Arrow and GeoParquet
 
 `Network` accepts Arrow tables as well as GeoDataFrames. `Network.nodes_arrow`

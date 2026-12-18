@@ -11,7 +11,7 @@ use geoarrow_array::GeoArrowArray;
 use crate::geometry::{self, Dimension, Metadata};
 use crate::problems::Problems;
 use crate::table::Table;
-use crate::{construct, split, strict};
+use crate::{components, construct, split, strict};
 
 /// The names of the columns that hold the topology of a network.
 pub(crate) const ID: &str = "id";
@@ -80,6 +80,45 @@ pub(crate) fn attributes_of(batch: &RecordBatch, skip: &[usize]) -> RecordBatch 
         .filter(|index| !skip.contains(index))
         .collect();
     batch.project(&kept).expect("the columns are those of the batch")
+}
+
+/// Set an attribute column: in place of the column of that name, or after
+/// the others if there is none. `values` has an array for each batch.
+pub(crate) fn with_attribute<'a>(
+    layout: &Layout,
+    batches: impl Iterator<Item = &'a RecordBatch>,
+    field: &Field,
+    values: impl Iterator<Item = ArrayRef>,
+) -> (Layout, Vec<RecordBatch>) {
+    let mut fields: Vec<Arc<Field>> = layout.attributes.fields().iter().cloned().collect();
+    let at = fields.iter().position(|other| other.name() == field.name());
+    match at {
+        Some(at) => fields[at] = Arc::new(field.clone()),
+        None => fields.push(Arc::new(field.clone())),
+    }
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        layout.attributes.metadata().clone(),
+    ));
+    let batches = batches
+        .zip(values)
+        .map(|(batch, values)| {
+            let rows = values.len();
+            let mut columns = batch.columns().to_vec();
+            match at {
+                Some(at) => columns[at] = values,
+                None => columns.push(values),
+            }
+            let options = RecordBatchOptions::new().with_row_count(Some(rows));
+            RecordBatch::try_new_with_options(schema.clone(), columns, &options)
+                .expect("the new column has a row for each row of the batch")
+        })
+        .collect();
+    let layout = Layout {
+        attributes: schema,
+        ..layout.clone()
+    };
+    (layout, batches)
 }
 
 /// A batch of attributes with no rows.
@@ -263,5 +302,20 @@ impl Network {
     pub fn split_edges_at_vertices(&self, splits: &Table) -> Result<Network, Problems> {
         let mut problems = Problems::new("the splits cannot be applied");
         split::split_at_vertices(self, splits, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Label the connected component of each node and edge, in a column
+    /// named `column` of both tables.
+    ///
+    /// Two nodes are in one component if a path of edges joins them, in
+    /// either direction along each edge. The label of a component is the
+    /// lowest `id` of its nodes, so a node with no edges is labelled with its
+    /// own `id`. A column that already has the name is replaced. Nothing else
+    /// changes.
+    ///
+    /// The column is refused if it has the name of a topology or geometry column.
+    pub fn label_components(&self, column: &str) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the components cannot be labelled");
+        components::label(self, column, &mut problems).ok_or(problems)
     }
 }

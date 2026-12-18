@@ -130,6 +130,13 @@ revisions.
 A convenience function that searches and applies in one call is a named
 sequence of these functions with documented defaults.
 
+A function that only adds a column, such as labelling connected components,
+is none of the three. It takes a strict network and returns one, and changes
+nothing but the column it writes. The label of a component is the lowest ID of
+its nodes: it is distinct, it needs no numbering pass, it is the same at any
+thread count, and a component that an edit leaves alone keeps its label. Sizes
+and an ordering by size are left to the caller.
+
 ### Tracing changes
 
 An edit returns the new network and nothing else. snkit keeps no record of

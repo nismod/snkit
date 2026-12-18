@@ -171,6 +171,15 @@ impl PyNetwork {
         let split = py.detach(|| self.inner.split_edges_at_vertices(&splits));
         problems_of(py, split, "the splits cannot be applied")
     }
+
+    /// Label the connected component of each node and edge in a column of both tables.
+    /// Raises ValueError if the column cannot be written.
+    fn label_components(&self, py: Python<'_>, column: &str) -> PyResult<Self> {
+        let inner = py
+            .detach(|| self.inner.label_components(column))
+            .map_err(refused)?;
+        Ok(Self { inner })
+    }
 }
 
 #[pymodule]
