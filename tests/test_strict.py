@@ -7,23 +7,15 @@ with a message that names what is wrong.
 
 import geopandas
 import numpy as np
-import pyarrow as pa
 import pytest
 import shapely
-from helpers import assert_same_frame
+from helpers import arrow_options, assert_same_frame, place, to_arrow
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from shapely.geometry import LineString, MultiPoint, Point, Polygon
 
 import snkit
 
-# Whole numbers make nodes that share a place, self-loops and edges of no
-# length common. Any finite float must also be kept exactly.
-coordinate = st.one_of(
-    st.integers(-2, 2).map(float),
-    st.floats(allow_nan=False, allow_infinity=False),
-)
-place = st.tuples(coordinate, coordinate)
 identifier = st.integers(0, 2**64 - 1)
 
 
@@ -56,23 +48,6 @@ def valid_tables(draw, min_nodes=1, min_edges=0):
     )
     edges["speed"] = edges["speed"].astype("float64")
     return nodes, edges
-
-
-@st.composite
-def arrow_options(draw):
-    """How to hand the tables to snkit: the geometry encoding and the size of each batch."""
-    return {
-        "encoding": draw(st.sampled_from(["WKB", "geoarrow", "geoarrow-separated"])),
-        "batch": draw(st.integers(1, 4)),
-    }
-
-
-def to_arrow(frame, encoding, batch):
-    if encoding == "WKB" or frame.empty:
-        table = pa.table(frame.to_arrow(geometry_encoding="WKB"))
-    else:
-        table = pa.table(frame.to_arrow(geometry_encoding="geoarrow", interleaved=encoding == "geoarrow"))
-    return pa.Table.from_batches(table.to_batches(max_chunksize=batch), schema=table.schema)
 
 
 def extension_name(table):

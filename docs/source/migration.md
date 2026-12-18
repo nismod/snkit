@@ -52,6 +52,9 @@ Functions from snkit 1 accept either kind of network. They return loose
 networks, and their IDs are text such as `node_0`, where a strict network needs
 unsigned 64-bit integers.
 
+`snkit.network.from_lines` constructs a strict network from lines. It joins
+lines where their ends are exactly equal and assigns the IDs itself.
+
 ## Arrow and GeoParquet
 
 `Network` accepts Arrow tables as well as GeoDataFrames. `Network.nodes_arrow`

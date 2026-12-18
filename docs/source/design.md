@@ -235,6 +235,14 @@ geometric crossings:
 4. Merge edges through nodes of degree two, reducing attributes.
 5. Optionally merge nodes within a tolerance, as a repair.
 
+Step 1 is `snkit.network.from_lines`. It keeps every line as an edge, in the
+order given, and makes a node at each place where a line starts or ends.
+Edges are numbered from zero in the order of the lines. Nodes are numbered
+from zero in the order their places are first met, taking the start of each
+line before its end. A column of the lines named `id`, `from_id` or `to_id` is
+kept with `_original` added to its name. The lines are refused, with a list of
+every problem, if any row is not a line of finite coordinates.
+
 Steps 1 to 3 need no tolerance. Crossing search, overlap matching,
 simplification and linking nodes to the nearest edge serve other sources and
 the multimodal pipeline, and follow later.

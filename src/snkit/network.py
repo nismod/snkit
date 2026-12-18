@@ -306,6 +306,63 @@ def read_parquet(
     return Network._wrap(_core.Network(nodes_table, edges_table, nodes_geometry, edges_geometry))
 
 
+def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
+    """Construct a strict network from lines, joining lines that share an end.
+
+    Each line becomes an edge, in the order given. A node is made at each
+    place where a line starts or ends, and lines join where those places are
+    exactly equal. Nothing else joins them: lines that cross, or that meet at
+    a vertex along the way, stay apart.
+
+    Edges have ``id`` values from zero in the order of the lines. Nodes have
+    ``id`` values from zero in the order their places are first met, taking
+    the start of each line before its end. Every column of the lines is kept
+    on the edges. A column named ``id``, ``from_id`` or ``to_id`` is kept with
+    ``_original`` added to its name, such as ``id_original``.
+
+    No coordinate changes, and no line is dropped or split.
+
+    Parameters
+    ----------
+    lines : geopandas.GeoDataFrame, geopandas.GeoSeries or Arrow table
+        Every row must be a line of at least two vertices with finite XY
+        coordinates. A line may be closed or have no length.
+    geometry : str, optional
+        The name of the geometry column of an Arrow table. It is needed only
+        when that column has no GeoArrow extension name and is not named
+        ``geometry``.
+
+    Returns
+    -------
+    Network
+        A strict network. Its nodes have the coordinate reference system of
+        the lines.
+
+    Raises
+    ------
+    ValueError
+        If any row cannot be an edge, such as a missing geometry or a
+        multi-part line. The message lists every problem.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoDataFrame(
+    ...     {"name": ["A1", "A2"]},
+    ...     geometry=[LineString([(0, 0), (1, 0)]), LineString([(1, 0), (1, 1)])],
+    ... )
+    >>> network = from_lines(lines)
+    >>> network
+    <snkit.Network: 3 nodes, 2 edges, strict>
+    >>> network.edges[["id", "from_id", "to_id", "name"]]
+       id  from_id  to_id name
+    0   0        0      1   A1
+    1   1        1      2   A2
+    """
+    table, active_geometry = _arrow.to_arrow(lines)
+    return Network._wrap(_core.Network.from_lines(table, geometry or active_geometry))
+
+
 def read_file(
     filename: str,
     nodes_layer: Optional[str] = "nodes",

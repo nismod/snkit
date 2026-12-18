@@ -221,16 +221,10 @@ fn each_broken_invariant_is_named() {
     );
 
     let found = problems(|parts| parts.lines[0] = Some(wkb_line(&[0.0, 0.0, f64::INFINITY, 5.0, 2.0, 1.0])));
-    assert_eq!(
-        found,
-        ["edges: 1 row with a coordinate that is not finite (0)"]
-    );
+    assert_eq!(found, ["edges: 1 row with a coordinate that is not finite (0)"]);
 
     let found = problems(|parts| parts.points[0] = Some(wkb_point([f64::NAN, 0.0])));
-    assert_eq!(
-        found,
-        ["nodes: 1 row with a coordinate that is not finite (0)"]
-    );
+    assert_eq!(found, ["nodes: 1 row with a coordinate that is not finite (0)"]);
 
     let found = problems(|parts| parts.edge_crs = Some("EPSG:4326"));
     assert_eq!(

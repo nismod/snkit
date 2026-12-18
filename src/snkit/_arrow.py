@@ -16,7 +16,7 @@ import pandas
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pyproj
-from geopandas import GeoDataFrame
+from geopandas import GeoDataFrame, GeoSeries
 
 from snkit import _core
 
@@ -49,6 +49,8 @@ def to_arrow(data: Any) -> Tuple[Any, Optional[str]]:
     """
     if data is None:
         data = GeoDataFrame(geometry=[])
+    if isinstance(data, GeoSeries):
+        data = data.to_frame(data.name or "geometry")
     if isinstance(data, GeoDataFrame):
         return data.to_arrow(geometry_encoding="WKB"), data.active_geometry_name
     if isinstance(data, pandas.DataFrame):

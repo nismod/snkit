@@ -82,6 +82,18 @@ impl PyNetwork {
         })
     }
 
+    /// A strict network with an edge for each line and a node where lines start or end.
+    /// Raises ValueError with every problem found.
+    #[staticmethod]
+    #[pyo3(signature = (lines, geometry=None))]
+    fn from_lines(py: Python<'_>, lines: &Bound<'_, PyAny>, geometry: Option<&str>) -> PyResult<Self> {
+        let lines = table_from(Some(lines), geometry)?;
+        match py.detach(|| Network::from_lines(&lines)) {
+            Ok(inner) => Ok(Self { inner }),
+            Err(error) => Err(PyValueError::new_err(error.to_string())),
+        }
+    }
+
     /// A loose network with these nodes and the edges of this network.
     #[pyo3(signature = (nodes, geometry=None))]
     fn with_nodes(&self, nodes: &Bound<'_, PyAny>, geometry: Option<&str>) -> PyResult<Self> {

@@ -7,7 +7,7 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
 use crate::geometry::{self, Encoding};
-use crate::strict;
+use crate::{construct, strict};
 
 /// An Arrow table: a schema and the record batches that hold its rows.
 ///
@@ -131,6 +131,24 @@ impl fmt::Display for NotStrict {
 
 impl std::error::Error for NotStrict {}
 
+/// The problems that stop a table of lines from becoming a network.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InvalidLines {
+    pub problems: Vec<String>,
+}
+
+impl fmt::Display for InvalidLines {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the lines cannot form a network:")?;
+        for problem in &self.problems {
+            write!(f, "\n- {problem}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for InvalidLines {}
+
 /// A network of nodes and edges. It is immutable, and cheap to clone.
 ///
 /// A network is loose when it is created: the tables are stored as given and
@@ -158,6 +176,33 @@ impl Network {
             nodes,
             edges,
             strict: false,
+        }
+    }
+
+    /// A strict network with one edge for each line, in the order given.
+    ///
+    /// A node is made at each place where a line starts or ends. Lines join
+    /// where those places are exactly equal. Nothing else joins them: lines
+    /// that cross, or that meet at a vertex along the way, stay apart.
+    ///
+    /// Edges are numbered from zero in the order of the lines, and nodes
+    /// from zero in the order their places are first met, taking the start of
+    /// each line before its end. Every column of the lines is kept on the
+    /// edges. A column named `id`, `from_id` or `to_id` is kept with
+    /// `_original` added to its name. The nodes have the geometry column name
+    /// and coordinate reference system of the lines.
+    ///
+    /// No coordinate changes. Every row must be a line of at least two
+    /// vertices with finite XY coordinates, or the lines are refused with
+    /// every problem found.
+    pub fn from_lines(lines: &Table) -> Result<Network, InvalidLines> {
+        match construct::from_lines(lines) {
+            Ok((nodes, edges)) => Ok(Network {
+                nodes,
+                edges,
+                strict: true,
+            }),
+            Err(problems) => Err(InvalidLines { problems }),
         }
     }
 

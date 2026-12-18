@@ -69,15 +69,9 @@ impl Report {
                 } => {
                     let listed: Vec<String> = rows.iter().map(u64::to_string).collect();
                     let plural = if *count == 1 { "" } else { "s" };
-                    let suffix = if *count as usize > rows.len() {
-                        ", ..."
-                    } else {
-                        ""
-                    };
+                    let suffix = if *count as usize > rows.len() { ", ..." } else { "" };
                     let ids = listed.join(", ");
-                    format!(
-                        "{table}: {count} row{plural} {what} ({ids}{suffix})"
-                    )
+                    format!("{table}: {count} row{plural} {what} ({ids}{suffix})")
                 }
             })
             .collect()
