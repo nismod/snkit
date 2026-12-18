@@ -332,8 +332,8 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
 
     If the lines have Z, it is part of each place: ends with the same X and Y
     and a different Z do not join, and the nodes have Z. If Z is not
-    meaningful, remove it first with `drop_zm`. If the lines have M, it is
-    kept on the edges, and it neither joins lines nor keeps them apart.
+    meaningful, remove it from the lines before calling. If the lines have M,
+    it is kept on the edges, and it neither joins lines nor keeps them apart.
 
     No coordinate changes, and no line is dropped or split.
 
@@ -505,38 +505,6 @@ def split_edges_at_vertices(network: Network, splits: Any) -> Network:
     """
     table, _ = _arrow.to_arrow(splits)
     return Network._wrap(network._core.split_edges_at_vertices(table))
-
-
-def drop_zm(table: Any, z: bool = True, m: bool = True, geometry: Optional[str] = None) -> Any:
-    """Remove Z, M or both from the geometry of a table, and return a ``pyarrow.Table``.
-
-    Use this before `from_lines` when Z is not meaningful, or is present on
-    only some rows. Every other column is returned as it is, and no row is
-    dropped. X and Y do not change.
-
-    Parameters
-    ----------
-    table : geopandas.GeoDataFrame, geopandas.GeoSeries or Arrow table
-        Geometry given as WKB, which is how a GeoDataFrame is passed, may be
-        of any type. Geometry given as GeoArrow must be points or lines.
-    z : bool, default True
-        Whether to remove Z.
-    m : bool, default True
-        Whether to remove M.
-    geometry : str, optional
-        The name of the geometry column, as for `from_lines`.
-
-    Examples
-    --------
-    >>> from shapely.geometry import LineString
-    >>> lines = geopandas.GeoSeries([LineString([(0, 0, 10), (1, 0, 12)]), LineString([(1, 0), (1, 1)])])
-    >>> line_problems(lines).to_pylist()
-    [{'table': 'lines', 'row': 1, 'problem': 'XY coordinates where the first row has XYZ'}]
-    >>> from_lines(drop_zm(lines))
-    <snkit.Network: 3 nodes, 2 edges, strict>
-    """
-    arrow, active_geometry = _arrow.to_arrow(table)
-    return _arrow.from_stream(_core.without_dimensions(arrow, geometry or active_geometry, z, m))
 
 
 def read_file(

@@ -5,7 +5,6 @@ and nodes have Z. M is a measure that is kept on edges and never compared.
 """
 
 import geopandas
-import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -16,7 +15,7 @@ from hypothesis import strategies as st
 from shapely.geometry import LineString, Point
 
 import snkit
-from snkit.network import drop_zm, from_lines, line_problems
+from snkit.network import from_lines, line_problems
 
 # few levels, so that ends often share X and Y and differ in Z
 level = st.sampled_from([0.0, 0.0, 3.5, -1.0])
@@ -84,38 +83,6 @@ def test_every_number_of_every_vertex_is_kept(drawn, batch):
         assert network.edges_arrow.schema.field("geometry").type.value_type.value_field.name == names["edges"]
 
 
-@given(lines_with())
-def test_dropping_z_and_m_leaves_the_other_numbers(drawn):
-    lines, dimensions = drawn
-    table = table_of(lines, dimensions)
-
-    for z, m in [(True, True), (True, False), (False, True), (False, False)]:
-        dropped = drop_zm(table, z=z, m=m)
-        assert dropped.drop_columns("geometry").equals(table.drop_columns("geometry"))
-        keep_z, keep_m = "Z" in dimensions and not z, "M" in dimensions and not m
-        expected = [
-            [
-                [
-                    vertex[0],
-                    vertex[1],
-                    *([vertex[2]] if keep_z else []),
-                    *([vertex[-1]] if keep_m else []),
-                ]
-                for vertex in line
-            ]
-            for line in lines
-        ]
-        shapes = shapely.from_wkb(dropped["geometry"].to_numpy(zero_copy_only=False)) if lines else []
-        assert all_coordinates(shapes) == expected
-        assert [bool(shape.has_z) for shape in shapes] == [keep_z] * len(lines)
-        assert [bool(shape.has_m) for shape in shapes] == [keep_m] * len(lines)
-
-    # without Z and M the network is the one that the XY lines give
-    flat = from_lines(drop_zm(table))
-    xy = from_lines(table_of([[vertex[:2] for vertex in line] for line in lines], "XY"))
-    assert sorted(node_places(flat).values()) == sorted(node_places(xy).values())
-
-
 @settings(deadline=None)
 @given(lines_with(min_lines=1))
 def test_z_and_m_are_kept_through_geoparquet(tmp_path_factory, drawn):
@@ -148,8 +115,8 @@ def test_ends_at_different_heights_do_not_join():
     assert len(network.nodes) == 5
     assert sorted(point.z for point in network.nodes.geometry) == [0, 0, 0, 6, 6]
 
-    # with Z removed, the three lines meet at (1, 0)
-    flat = from_lines(drop_zm(lines))
+    # once the caller has removed Z, the three lines meet at (1, 0)
+    flat = from_lines(lines.force_2d())
     assert len(flat.nodes) == 4
     assert not flat.nodes.geometry.has_z.any()
 
@@ -169,14 +136,14 @@ def test_rows_must_all_have_the_same_dimensions():
     with pytest.raises(ValueError, match="lines: 1 row with XYZ coordinates where the first row has XY"):
         from_lines(lines)
     assert line_problems(lines)["row"].to_pylist() == [1]
-    assert from_lines(drop_zm(lines)).is_strict
+    assert from_lines(lines.force_2d()).is_strict
 
 
 def test_nodes_and_edges_both_have_z_or_neither():
     network = from_lines(geopandas.GeoSeries([LineString([(0, 0, 1), (1, 0, 2)])]))
     assert network.problems() == []
 
-    flat_nodes = snkit.Network(drop_zm(network.nodes_arrow), network.edges_arrow)
+    flat_nodes = snkit.Network(network.nodes.assign(geometry=network.nodes.geometry.force_2d()), network.edges)
     assert flat_nodes.problems() == ["nodes have XY coordinates and edges have XYZ: both need Z, or neither"]
 
     nodes = network.nodes
@@ -201,26 +168,3 @@ def test_geoparquet_states_z_in_the_geometry_types(tmp_path):
     # GeoParquet has no name for geometry with M, so the types are left unstated
     assert types(with_z, "XYM", "edges") == []
     assert types([[(0.0, 0.0, 1.0, 5.0), (1.0, 1.0, 2.0, 6.0)]], "XYZM", "edges") == []
-
-
-def test_drop_zm_takes_any_geometry_as_wkb():
-    shapes = geopandas.GeoSeries(
-        [
-            shapely.from_wkt("MULTILINESTRING Z ((0 0 1, 1 1 2), (2 2 3, 3 3 4))"),
-            None,
-            shapely.from_wkt("POLYGON ZM ((0 0 1 9, 1 0 1 9, 1 1 1 9, 0 0 1 9))"),
-            Point(1, 2),
-        ],
-        crs="EPSG:4326",
-    )
-    dropped = geopandas.GeoDataFrame.from_arrow(drop_zm(shapes))
-    assert dropped.crs == "EPSG:4326"
-    assert dropped.geometry.isna().tolist() == [False, True, False, False]
-    assert dropped.geometry.dropna().to_wkt().tolist() == [
-        "MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))",
-        "POLYGON ((0 0, 1 0, 1 1, 0 0))",
-        "POINT (1 2)",
-    ]
-    only_m = geopandas.GeoDataFrame.from_arrow(drop_zm(shapes, z=False))
-    assert only_m.geometry[2].wkt == "POLYGON Z ((0 0 1, 1 0 1, 1 1 1, 0 0 1))"
-    assert np.array_equal(only_m.geometry.has_z, [True, False, True, False])

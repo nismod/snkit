@@ -198,27 +198,9 @@ impl PyNetwork {
     }
 }
 
-/// A table without Z, M or both in its geometry column, as an Arrow C stream capsule.
-#[pyfunction]
-#[pyo3(signature = (table, geometry=None, z=true, m=true))]
-fn without_dimensions<'py>(
-    py: Python<'py>,
-    table: &Bound<'py, PyAny>,
-    geometry: Option<&str>,
-    z: bool,
-    m: bool,
-) -> PyResult<Bound<'py, PyCapsule>> {
-    let table = table_from(Some(table), geometry)?;
-    let reduced = py
-        .detach(|| table.without_dimensions(z, m))
-        .map_err(PyValueError::new_err)?;
-    stream(py, &reduced)
-}
-
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyNetwork>()?;
-    module.add_function(wrap_pyfunction!(without_dimensions, module)?)?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

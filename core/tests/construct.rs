@@ -499,9 +499,13 @@ fn lines_of_mixed_dimensions_are_refused() {
         ["lines: 1 row with a coordinate that is not finite (1)"]
     );
 
-    // without Z the same lines form a network
-    let flat = lines(shapes, 2).without_dimensions(true, true).unwrap();
-    let network = Network::from_lines(&flat).unwrap();
+    // once the caller has removed Z, the same lines form a network
+    let flat = vec![
+        wkb_line(&[0.0, 0.0, 1.0, 0.0]),
+        wkb_line(&[1.0, 0.0, 2.0, 0.0]),
+        wkb_line(&[1.0, 0.0, 2.0, 0.0]),
+    ];
+    let network = Network::from_lines(&lines(flat, 2)).unwrap();
     assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xy));
     assert_eq!(network.nodes().num_rows(), 3);
 }

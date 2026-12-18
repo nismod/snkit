@@ -86,42 +86,6 @@ impl Table {
             .map(|index| self.schema.field(index).name().as_str())
     }
 
-    /// This table with Z, M or both removed from its geometry column.
-    ///
-    /// A WKB column may hold any kind of geometry. A GeoArrow column must
-    /// hold points or lines. A table without a geometry column is returned as
-    /// it is.
-    pub fn without_dimensions(&self, z: bool, m: bool) -> Result<Table, String> {
-        let Some(index) = self.geometry else {
-            return Ok(self.clone());
-        };
-        let field = self.schema.field(index);
-        let mut reduced = Vec::with_capacity(self.batches.len());
-        let mut reduced_field = None;
-        for batch in &self.batches {
-            let (array, field) = geometry::without_dimensions(batch.column(index).as_ref(), field, z, m)?;
-            reduced.push(array);
-            reduced_field = Some(field);
-        }
-        let Some(reduced_field) = reduced_field else {
-            return Ok(self.clone());
-        };
-        let mut fields: Vec<_> = self.schema.fields().iter().cloned().collect();
-        fields[index] = Arc::new(reduced_field);
-        let schema = Arc::new(Schema::new_with_metadata(fields, self.schema.metadata().clone()));
-        let mut batches = Vec::with_capacity(self.batches.len());
-        for (batch, array) in self.batches.iter().zip(reduced) {
-            let mut columns = batch.columns().to_vec();
-            columns[index] = array;
-            batches.push(RecordBatch::try_new(schema.clone(), columns).map_err(|e| e.to_string())?);
-        }
-        Ok(Table {
-            schema,
-            batches,
-            geometry: self.geometry,
-        })
-    }
-
     /// This table with a strict point or line geometry column written as WKB.
     /// A table with any other geometry column, or none, is returned as it is.
     pub fn with_wkb_geometry(&self) -> Result<Table, String> {

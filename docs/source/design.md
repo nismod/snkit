@@ -161,10 +161,10 @@ and distance- measures. (In a projected CRS, we work on the projected plane.)
 
 Z is data. Where a table has Z it is part of where each vertex is: lines join
 only where X, Y and Z are all equal, a line meets its nodes in Z as well, and
-nodes carry Z. If Z is not meaningful, the caller removes it with
-`snkit.network.drop_zm`. A table where only some rows have Z is refused. An
-option to match on X and Y alone, for data with Z partly missing, can be
-added when a dataset needs it.
+nodes carry Z. If Z is not meaningful, the caller removes it before giving
+the data to snkit. A table where only some rows have Z is refused. An option
+to match on X and Y alone, for data with Z partly missing, can be added when
+a dataset needs it.
 
 M is a measure along a line. It is kept on the vertices of edges and never
 says where anything is: it neither joins lines nor keeps them apart, and
