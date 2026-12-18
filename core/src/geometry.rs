@@ -24,14 +24,12 @@ use arrow::array::{
 };
 use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, Field, Schema};
-use geo_traits::{
-    CoordTrait, GeometryTrait, GeometryType, LineStringTrait, PointTrait, UnimplementedGeometryCollection,
-    UnimplementedLine, UnimplementedMultiLineString, UnimplementedMultiPoint, UnimplementedMultiPolygon,
-    UnimplementedPolygon, UnimplementedRect, UnimplementedTriangle,
-};
+use geo_traits::{GeometryTrait, GeometryType};
+use geoarrow_array::array::{LineStringArray, PointArray};
+use geoarrow_array::GeoArrowArrayAccessor;
 use geoarrow_schema::{CoordType, LineStringType, Metadata, PointType, WkbType};
 pub use geoarrow_schema::{Dimension, GeoArrowType};
-use wkb::writer::{write_geometry, WriteOptions};
+use wkb::writer::{write_line_string, write_point, WriteOptions};
 use wkb::Endianness;
 
 /// The position of the geometry column of a table.
@@ -660,182 +658,39 @@ pub fn strict_coordinates(array: &dyn Array) -> Option<&[f64]> {
     Some(&values.values()[start..start + list.value_length() as usize * list.len()])
 }
 
-/// A vertex, as the WKB writer reads it.
-struct Vertex<'a> {
-    numbers: &'a [f64],
-    dimension: Dimension,
-}
-
-impl CoordTrait for Vertex<'_> {
-    type T = f64;
-
-    fn dim(&self) -> geo_traits::Dimensions {
-        self.dimension.into()
-    }
-
-    fn x(&self) -> f64 {
-        self.numbers[0]
-    }
-
-    fn y(&self) -> f64 {
-        self.numbers[1]
-    }
-
-    fn nth_or_panic(&self, n: usize) -> f64 {
-        self.numbers[n]
-    }
-}
-
-/// A point or a line of a strict column, as the WKB writer reads it.
-/// `numbers` holds the numbers of the point, or of each vertex of the line.
-struct Shape<'a> {
-    numbers: &'a [f64],
-    dimension: Dimension,
-    is_line: bool,
-}
-
-impl<'a> Shape<'a> {
-    fn vertex(&self, i: usize) -> Vertex<'a> {
-        let size = self.dimension.size();
-        Vertex {
-            numbers: &self.numbers[size * i..size * (i + 1)],
-            dimension: self.dimension,
-        }
-    }
-}
-
-impl<'a> GeometryTrait for Shape<'a> {
-    type T = f64;
-    type PointType<'b>
-        = Shape<'a>
-    where
-        Self: 'b;
-    type LineStringType<'b>
-        = Shape<'a>
-    where
-        Self: 'b;
-    type PolygonType<'b>
-        = UnimplementedPolygon<f64>
-    where
-        Self: 'b;
-    type MultiPointType<'b>
-        = UnimplementedMultiPoint<f64>
-    where
-        Self: 'b;
-    type MultiLineStringType<'b>
-        = UnimplementedMultiLineString<f64>
-    where
-        Self: 'b;
-    type MultiPolygonType<'b>
-        = UnimplementedMultiPolygon<f64>
-    where
-        Self: 'b;
-    type GeometryCollectionType<'b>
-        = UnimplementedGeometryCollection<f64>
-    where
-        Self: 'b;
-    type RectType<'b>
-        = UnimplementedRect<f64>
-    where
-        Self: 'b;
-    type TriangleType<'b>
-        = UnimplementedTriangle<f64>
-    where
-        Self: 'b;
-    type LineType<'b>
-        = UnimplementedLine<f64>
-    where
-        Self: 'b;
-
-    fn dim(&self) -> geo_traits::Dimensions {
-        self.dimension.into()
-    }
-
-    fn as_type(
-        &self,
-    ) -> GeometryType<
-        '_,
-        Shape<'a>,
-        Shape<'a>,
-        UnimplementedPolygon<f64>,
-        UnimplementedMultiPoint<f64>,
-        UnimplementedMultiLineString<f64>,
-        UnimplementedMultiPolygon<f64>,
-        UnimplementedGeometryCollection<f64>,
-        UnimplementedRect<f64>,
-        UnimplementedTriangle<f64>,
-        UnimplementedLine<f64>,
-    > {
-        if self.is_line {
-            GeometryType::LineString(self)
-        } else {
-            GeometryType::Point(self)
-        }
-    }
-}
-
-impl<'a> PointTrait for Shape<'a> {
-    type CoordType<'b>
-        = Vertex<'a>
-    where
-        Self: 'b;
-
-    fn coord(&self) -> Option<Vertex<'a>> {
-        Some(self.vertex(0))
-    }
-}
-
-impl<'a> LineStringTrait for Shape<'a> {
-    type CoordType<'b>
-        = Vertex<'a>
-    where
-        Self: 'b;
-
-    fn num_coords(&self) -> usize {
-        self.numbers.len() / self.dimension.size()
-    }
-
-    unsafe fn coord_unchecked(&self, i: usize) -> Vertex<'a> {
-        self.vertex(i)
-    }
-}
-
 /// Write a strict point or line column as little-endian ISO WKB, with the
-/// writer of the `wkb` crate.
+/// writer of the `wkb` crate. The `geoarrow-array` crate gives each row as a
+/// geometry that the writer takes.
 pub fn to_wkb(array: &dyn Array, kind: &GeoArrowType) -> Result<BinaryArray, String> {
     let options = WriteOptions {
         endianness: Endianness::LittleEndian,
     };
+    let failed = |error: &dyn std::fmt::Display| format!("geometry column cannot be written as WKB: {error}");
     let mut bytes = Vec::new();
     let mut ends = Vec::with_capacity(array.len() + 1);
     ends.push(0i32);
-    let mut write = |numbers: &[f64], dimension: Dimension, is_line: bool| -> Result<(), String> {
-        let shape = Shape {
-            numbers,
-            dimension,
-            is_line,
-        };
-        write_geometry(&mut bytes, &shape, &options).map_err(|error| error.to_string())?;
+    let mut end_of_row = |bytes: &Vec<u8>| -> Result<(), String> {
         let end = i32::try_from(bytes.len());
         ends.push(end.map_err(|_| "geometry column is too large to write as WKB in one batch")?);
         Ok(())
     };
     match kind {
         GeoArrowType::Point(point) => {
-            let coords = strict_coordinates(array).ok_or("geometry column is not a strict point column")?;
-            for numbers in coords.chunks_exact(point.dimension().size()) {
-                write(numbers, point.dimension(), false)?;
+            let points = PointArray::try_from((array, point.clone()))
+                .map_err(|error| format!("geometry column is not a strict point column: {error}"))?;
+            for point in points.iter_values() {
+                let point = point.map_err(|error| failed(&error))?;
+                write_point(&mut bytes, &point, &options).map_err(|error| failed(&error))?;
+                end_of_row(&bytes)?;
             }
         }
         GeoArrowType::LineString(line) => {
-            let list = array.as_any().downcast_ref::<ListArray>();
-            let list = list.ok_or("geometry column is not a strict line column")?;
-            let coords = strict_coordinates(list.values().as_ref())
-                .ok_or("geometry column is not a strict line column")?;
-            let size = line.dimension().size();
-            for pair in list.value_offsets().windows(2) {
-                let (start, end) = (pair[0] as usize, pair[1] as usize);
-                write(&coords[size * start..size * end], line.dimension(), true)?;
+            let lines = LineStringArray::try_from((array, line.clone()))
+                .map_err(|error| format!("geometry column is not a strict line column: {error}"))?;
+            for line in lines.iter_values() {
+                let line = line.map_err(|error| failed(&error))?;
+                write_line_string(&mut bytes, &line, &options).map_err(|error| failed(&error))?;
+                end_of_row(&bytes)?;
             }
         }
         _ => return Err("only strict point and line columns can be written as WKB".to_string()),
