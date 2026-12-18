@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import multiprocessing
 import os
@@ -772,6 +773,160 @@ def merge_edges_problems(network: Network, chains: Any, reducers: Optional[Dict[
     """
     core = _strict_core(network, "merging edges")
     return _arrow.from_stream(core.merge_edges_problems(_arrow.plain_table(chains), _rules(reducers)))
+
+
+def _is_geographic(core: _core.Network) -> bool:
+    """Whether the coordinates of a strict network are longitude and latitude."""
+    crs = core.crs
+    if crs is None:
+        return False
+    return bool(pyproj.CRS.from_user_input(json.loads(crs)).is_geographic)
+
+
+def match_near_nodes(network: Network, tolerance: float) -> Any:
+    """Find the groups of nodes that are within a tolerance of one another, as a ``pyarrow.Table``.
+
+    Two nodes are in one group if they are no further apart than the
+    tolerance, or are joined by a run of nodes that each are. A group can
+    therefore be wider than the tolerance.
+
+    The coordinate reference system decides how distance is measured. If it
+    is geographic, the tolerance is in metres and distance is measured over a
+    sphere, which is right across the antimeridian and at the poles and is
+    within about 0.5% of the distance on the WGS 84 ellipsoid. Otherwise, or
+    if there is none, distance is planar and the tolerance is in the units of
+    the coordinates. Z is not part of the distance. With a tolerance of zero,
+    only nodes at exactly equal coordinates are grouped.
+
+    The table has a row for each group of two or more nodes:
+
+    - ``nodes``: a list of the ``id`` of each node, lowest first.
+    - ``distances``: a list of the distance from each node to the middle of
+      the group, in the same order.
+    - ``x``, ``y`` and, if the nodes have it, ``z``: the middle of the group,
+      which is the mean of where its nodes are.
+
+    Each row is one merge. Filter the rows, or change them, and give them to
+    `merge_nodes`, which uses the distances and the place as they are given.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    tolerance : float
+        The greatest distance between two nodes that are near. It must be
+        finite, and zero or more.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, the tolerance cannot be used, or the
+        network is geographic and a node has a latitude outside -90 to 90.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoSeries([LineString([(0, 0), (10, 0)]), LineString([(10.5, 0), (20, 0)])])
+    >>> network = from_lines(lines)
+    >>> groups = match_near_nodes(network, tolerance=1)
+    >>> groups.to_pylist()
+    [{'nodes': [1, 2], 'distances': [0.25, 0.25], 'x': 10.25, 'y': 0.0}]
+    >>> merged = merge_nodes(network, groups, tolerance=1)
+    >>> merged
+    <snkit.Network: 3 nodes, 2 edges, strict>
+    >>> [line.wkt for line in merged.edges.geometry]
+    ['LINESTRING (0 0, 10.25 0)', 'LINESTRING (10.25 0, 20 0)']
+    """
+    core = _strict_core(network, "finding near nodes")
+    return _arrow.from_stream(core.near_nodes(float(tolerance), _is_geographic(core)))
+
+
+def merge_nodes(network: Network, groups: Any, tolerance: float, reducers: Optional[Dict[str, str]] = None) -> Network:
+    """Merge each group of nodes listed into one node, and return the new network.
+
+    The rows are applied as given. Nothing is searched for, and no distance
+    is measured: the distances and the place of each row are used as they
+    are. To merge nodes that are near one another, give the table from
+    `match_near_nodes`, filtered or changed as needed.
+
+    Each group becomes one node at the place given, with the lowest ``id`` of
+    the group, in the row that node had. The other nodes of the group are
+    removed. Each column of the nodes is reduced to one value by its rule in
+    ``reducers``, as `merge_edges_through_nodes` reduces the columns of
+    edges, in the order of the list. A column without a rule keeps its first
+    value that is not null.
+
+    Every edge keeps its row, its ``id`` and its columns. An end of an edge
+    at a node of a group goes to the merged node:
+
+    - If the distance listed for the node is no more than ``tolerance``, the
+      vertex at that end is moved to the merged node.
+    - Otherwise the vertex stays where it is, and a vertex is added beyond it
+      at the merged node. If the edges have M, the new vertex has the M of
+      that end.
+
+    No other vertex changes. An edge between two nodes of one group becomes a
+    loop, and edges that had different ends can come to have the same ends.
+    Both are kept.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    groups : Arrow table or pandas.DataFrame
+        A row for each group, with the columns ``nodes``, a list of ``id``
+        values; ``distances``, a list with a number for each node; and ``x``,
+        ``y`` and, if the nodes have Z, ``z``, where to put the merged node.
+        Other columns are ignored. A group of one node moves that node.
+    tolerance : float
+        The greatest listed distance at which the end of an edge is moved.
+        Give ``math.inf`` to move every end, or zero to add a vertex at every
+        end that is not already at the place.
+    reducers : dict, optional
+        The rule for a column of the nodes, by its name.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, a row names a node that does not exist
+        or one that another row names, its lists do not match, its place is
+        not finite, or a rule cannot be applied to its column. The message
+        lists every problem, and nothing is applied. `merge_nodes_problems`
+        gives the row of each.
+    """
+    core = _strict_core(network, "merging nodes")
+    return Network._strict(core.merge_nodes(_arrow.plain_table(groups), float(tolerance), _rules(reducers)))
+
+
+def merge_nodes_problems(
+    network: Network, groups: Any, tolerance: float, reducers: Optional[Dict[str, str]] = None
+) -> Any:
+    """List every problem that stops `merge_nodes` from merging these groups, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``groups``, ``nodes`` or ``reducers``), ``row`` (the number of the row
+    of the groups, from zero) and ``problem``. A problem with a whole table,
+    or with a rule, has a null ``row``. The table is empty if the groups can
+    be merged.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    groups : Arrow table or pandas.DataFrame
+        The groups, as for `merge_nodes`.
+    tolerance : float
+        The tolerance, as for `merge_nodes`.
+    reducers : dict, optional
+        The rules, as for `merge_nodes`.
+    """
+    core = _strict_core(network, "merging nodes")
+    return _arrow.from_stream(core.merge_nodes_problems(_arrow.plain_table(groups), float(tolerance), _rules(reducers)))
 
 
 def label_components(network: Network, column: str = "component_id") -> Network:

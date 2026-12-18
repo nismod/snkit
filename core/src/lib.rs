@@ -11,6 +11,7 @@ mod construct;
 pub mod geometry;
 mod graph;
 mod merge;
+mod near;
 mod network;
 mod problems;
 #[cfg(feature = "python")]

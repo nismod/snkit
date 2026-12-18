@@ -11,7 +11,7 @@ use geoarrow_array::GeoArrowArray;
 use crate::geometry::{self, Dimension, Metadata};
 use crate::problems::Problems;
 use crate::table::Table;
-use crate::{components, construct, merge, split, strict};
+use crate::{components, construct, merge, near, split, strict};
 
 /// The names of the columns that hold the topology of a network.
 pub(crate) const ID: &str = "id";
@@ -413,5 +413,69 @@ impl Network {
     ) -> Result<Network, Problems> {
         let mut problems = Problems::new("the edges cannot be merged");
         merge::merge_chains(self, chains, reducers, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// The coordinate reference system of the network, as it was given: a
+    /// string or a PROJJSON object, written as JSON. `None` if there is none.
+    pub fn crs(&self) -> Option<String> {
+        let crs = self.node_layout.metadata.crs().crs_value()?;
+        Some(crs.to_string())
+    }
+
+    /// Find the groups of nodes that are within `tolerance` of one another.
+    ///
+    /// Two nodes are in one group if they are no further apart than the
+    /// tolerance, or are joined by a run of nodes that each are. With
+    /// `geographic`, the coordinates are longitude and latitude in degrees,
+    /// and distance is measured in metres over a sphere, which is right
+    /// across the antimeridian and at the poles. Otherwise distance is
+    /// planar, in the units of the coordinates. Z is not part of the
+    /// distance. With a tolerance of zero, only nodes at exactly equal
+    /// coordinates are grouped.
+    ///
+    /// The table has a row for each group of two or more nodes: `nodes`, a
+    /// list of their ids, lowest first; `x`, `y` and, if the nodes have it,
+    /// `z`, the middle of the group, which is the mean of where its nodes
+    /// are; and `distances`, a list of the distance from each node to the
+    /// middle. The rows are in order of the lowest id of each group. They can
+    /// be filtered or changed and given to [`Network::merge_nodes`].
+    ///
+    /// The search is refused if the tolerance is not a finite number of zero
+    /// or more, or, with `geographic`, if a node has a latitude outside -90
+    /// to 90.
+    pub fn near_nodes(&self, tolerance: f64, geographic: bool) -> Result<Table, Problems> {
+        let mut problems = Problems::new("the nodes cannot be matched");
+        near::near_nodes(self, tolerance, geographic, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Merge each group of nodes listed in `groups` into one node, and
+    /// return the new network, or every problem with the rows of `groups`.
+    ///
+    /// `groups` has the columns that [`Network::near_nodes`] gives: `nodes`,
+    /// a list of node ids; `distances`, a list with a number for each node;
+    /// and `x`, `y` and, if the nodes have Z, `z`. Other columns are ignored.
+    /// The rows are applied as given: nothing is searched for or measured.
+    ///
+    /// Each group becomes one node at the place given, with the lowest id of
+    /// the group, in the row that node had. The other nodes of the group are
+    /// removed. Each attribute of the nodes is reduced by its rule in
+    /// `reducers`, as [`Network::merge_edges_through_nodes`] reduces the
+    /// attributes of edges, in the order of the list.
+    ///
+    /// Every edge keeps its row, its id and its attributes. An end of an
+    /// edge at a node of a group goes to the merged node. If the distance
+    /// listed for the node is no more than `tolerance`, the vertex at that
+    /// end is moved to the merged node. Otherwise the vertex stays, and a
+    /// vertex is added beyond it at the merged node, with the M of that end
+    /// if the edges have M. No other vertex changes. An edge between two
+    /// nodes of one group becomes a loop.
+    pub fn merge_nodes(
+        &self,
+        groups: &Table,
+        tolerance: f64,
+        reducers: &[(String, String)],
+    ) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the nodes cannot be merged");
+        near::merge_nodes(self, groups, tolerance, reducers, &mut problems).ok_or_else(|| problems.sorted())
     }
 }

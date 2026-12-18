@@ -143,6 +143,12 @@ impl PyNetwork {
         self.inner.directed()
     }
 
+    /// The coordinate reference system, as JSON, or None.
+    #[getter]
+    fn crs(&self) -> Option<String> {
+        self.inner.crs()
+    }
+
     #[getter]
     fn nodes_geometry(&self) -> &str {
         self.inner.nodes_geometry()
@@ -229,6 +235,48 @@ impl PyNetwork {
         let chains = table_from(chains)?;
         let merged = py.detach(|| self.inner.merge_edges_through_nodes(&chains, &reducers));
         problems_of(py, merged, "the edges cannot be merged")
+    }
+
+    /// The groups of nodes within a tolerance of one another, as an Arrow C stream capsule.
+    /// Raises ValueError if the search is refused.
+    fn near_nodes<'py>(
+        &self,
+        py: Python<'py>,
+        tolerance: f64,
+        geographic: bool,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py
+            .detach(|| self.inner.near_nodes(tolerance, geographic))
+            .map_err(refused)?;
+        stream(py, &table)
+    }
+
+    /// Merge each group of nodes listed into one node. Raises ValueError with every problem found.
+    fn merge_nodes(
+        &self,
+        py: Python<'_>,
+        groups: &Bound<'_, PyAny>,
+        tolerance: f64,
+        reducers: Vec<(String, String)>,
+    ) -> PyResult<Self> {
+        let groups = table_from(groups)?;
+        let inner = py
+            .detach(|| self.inner.merge_nodes(&groups, tolerance, &reducers))
+            .map_err(refused)?;
+        Ok(Self { inner })
+    }
+
+    /// Every problem that stops these groups from being merged, as an Arrow C stream capsule.
+    fn merge_nodes_problems<'py>(
+        &self,
+        py: Python<'py>,
+        groups: &Bound<'py, PyAny>,
+        tolerance: f64,
+        reducers: Vec<(String, String)>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let groups = table_from(groups)?;
+        let merged = py.detach(|| self.inner.merge_nodes(&groups, tolerance, &reducers));
+        problems_of(py, merged, "the nodes cannot be merged")
     }
 }
 

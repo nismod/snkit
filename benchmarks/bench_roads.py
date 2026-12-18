@@ -1,9 +1,15 @@
 """Time the steps of the roads pipeline.
 
-The steps so far are to construct a network from lines, to find the vertices
-that edges share, and to split the edges there. The time to get the lines
-into Arrow, the time of each step and the time to convert the result are
-reported separately, with the peak memory of the process.
+The steps are to construct a network from lines, to find the vertices that
+edges share and split the edges there, to label connected components, to
+merge edges through nodes that join only two, and to merge nodes within a
+tolerance. The time to get the lines into Arrow, the time of each step and
+the time to convert the result are reported separately, with the peak memory
+of the process.
+
+On the grid, splitting leaves almost no node that joins only two edges, so
+merging edges is also timed on the network before the split, where it joins
+the lines of each street end to end. That result is not used.
 
 Lines come from one of two sources:
 
@@ -32,7 +38,16 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import snkit
-from snkit.network import from_lines, match_shared_vertices, split_edges_at_vertices
+from snkit.network import (
+    from_lines,
+    label_components,
+    match_near_nodes,
+    match_shared_vertices,
+    match_through_nodes,
+    merge_edges_through_nodes,
+    merge_nodes,
+    split_edges_at_vertices,
+)
 
 
 STREET = 5  # how many blocks long each line of the grid is
@@ -90,6 +105,12 @@ def main():
     source.add_argument("--lines", type=Path, metavar="PATH", help="read lines from a file")
     parser.add_argument("--layer", help="layer to read from a file that has several")
     parser.add_argument("--where", help="SQL condition on the rows to read")
+    parser.add_argument(
+        "--tolerance",
+        type=float,
+        default=1.0,
+        help="tolerance for merging near nodes: metres if the lines are geographic, or else their units",
+    )
     parser.add_argument("--frames", action="store_true", help="also time converting the edges to a GeoDataFrame")
     parser.add_argument("--write", type=Path, metavar="DIR", help="also time writing GeoParquet to this directory")
     args = parser.parse_args()
@@ -109,8 +130,17 @@ def main():
 
     network = timed("from_lines_s", lambda: from_lines(lines, geometry=geometry))
     joined_at_ends = (network.nodes_arrow.num_rows, network.edges_arrow.num_rows)
+    if args.grid:
+        streets = timed("streets_match_through_nodes_s", lambda: match_through_nodes(network))
+        rules = {"lanes": "max", "highway": "set"}
+        timed("streets_merge_edges_s", lambda: merge_edges_through_nodes(network, streets, rules))
     shared = timed("match_shared_vertices_s", lambda: match_shared_vertices(network))
     network = timed("split_edges_at_vertices_s", lambda: split_edges_at_vertices(network, shared))
+    network = timed("label_components_s", lambda: label_components(network))
+    chains = timed("match_through_nodes_s", lambda: match_through_nodes(network))
+    network = timed("merge_edges_through_nodes_s", lambda: merge_edges_through_nodes(network, chains))
+    groups = timed("match_near_nodes_s", lambda: match_near_nodes(network, args.tolerance))
+    network = timed("merge_nodes_s", lambda: merge_nodes(network, groups, args.tolerance))
     edges = timed("edges_to_arrow_s", lambda: network.edges_arrow)
     nodes = network.nodes_arrow
     if args.frames:
@@ -131,6 +161,8 @@ def main():
         "lines": lines.num_rows,
         "nodes_from_lines": joined_at_ends[0],
         "shared_vertices": shared.num_rows,
+        "chains": chains.num_rows,
+        "near_groups": groups.num_rows,
         "nodes": nodes.num_rows,
         "edges": edges.num_rows,
         **times,

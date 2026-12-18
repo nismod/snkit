@@ -1,6 +1,6 @@
 //! Read the columns of a table that is given to an edit.
 
-use arrow::array::{Array, LargeListArray, UInt64Array};
+use arrow::array::{Array, Float64Array, LargeListArray, UInt64Array};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field};
 use std::sync::Arc;
@@ -108,6 +108,95 @@ pub(crate) fn whole_number_lists(
                 values.push(None);
             } else {
                 values.push(Some(list.values().to_vec()));
+            }
+        }
+    }
+    Some(values)
+}
+
+/// Read a column of numbers from a table given to an edit, which is named
+/// `of` in the problems. Returns `None` if the table has no such column or
+/// it does not hold numbers, which is reported.
+pub(crate) fn numbers(
+    table: &Table,
+    name: &str,
+    of: &'static str,
+    problems: &mut Problems,
+) -> Option<Vec<Option<f64>>> {
+    let Ok(index) = table.schema().index_of(name) else {
+        problems.whole(Some(of), format!("no '{name}' column"));
+        return None;
+    };
+    let data_type = table.schema().field(index).data_type();
+    if !(data_type.is_integer() || data_type.is_floating()) {
+        problems.whole(Some(of), format!("'{name}' must be numbers, found {data_type}"));
+        return None;
+    }
+    let mut values = Vec::with_capacity(table.num_rows());
+    for batch in table.batches() {
+        let column = cast(batch.column(index), &DataType::Float64).expect("numbers can be cast");
+        let column = column
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("cast to floats");
+        values.extend(column.iter());
+    }
+    Some(values)
+}
+
+/// Read a column of lists of numbers from a table given to an edit, which
+/// is named `of` in the problems.
+///
+/// Returns `None` if the table has no such column or it cannot be read. A
+/// row that is null, or has a null in its list, is reported and is `None` in
+/// the result.
+pub(crate) fn number_lists(
+    table: &Table,
+    name: &str,
+    of: &'static str,
+    problems: &mut Problems,
+) -> Option<Vec<Option<Vec<f64>>>> {
+    let Ok(index) = table.schema().index_of(name) else {
+        problems.whole(Some(of), format!("no '{name}' column"));
+        return None;
+    };
+    let data_type = table.schema().field(index).data_type();
+    let item = match data_type {
+        DataType::List(item) | DataType::LargeList(item) => Some(item.data_type()),
+        _ => None,
+    };
+    if !item.is_some_and(|item| item.is_integer() || item.is_floating()) {
+        problems.whole(
+            Some(of),
+            format!("'{name}' must be lists of numbers, found {data_type}"),
+        );
+        return None;
+    }
+    let wanted = DataType::LargeList(Arc::new(Field::new_list_field(DataType::Float64, true)));
+    let mut values = Vec::with_capacity(table.num_rows());
+    for batch in table.batches() {
+        let column = cast(batch.column(index), &wanted).expect("lists of numbers can be cast");
+        let column = column
+            .as_any()
+            .downcast_ref::<LargeListArray>()
+            .expect("cast to lists");
+        for row in 0..column.len() {
+            let list = column.is_valid(row).then(|| column.value(row));
+            let list = list.as_ref().map(|list| {
+                list.as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("cast to floats")
+            });
+            match list {
+                Some(list) if list.null_count() == 0 => values.push(Some(list.values().to_vec())),
+                _ => {
+                    problems.row(
+                        of,
+                        &format!("a null in its {name}, or no list"),
+                        values.len() as u64,
+                    );
+                    values.push(None);
+                }
             }
         }
     }

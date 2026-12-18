@@ -10,7 +10,7 @@ use crate::network::{with_attribute, Network, FROM, ID, TO};
 use crate::problems::Problems;
 
 /// The root of the set that `node` is in, halving the path to it.
-fn find(parent: &mut [usize], mut node: usize) -> usize {
+pub(crate) fn find(parent: &mut [usize], mut node: usize) -> usize {
     while parent[node] != node {
         parent[node] = parent[parent[node]];
         node = parent[node];

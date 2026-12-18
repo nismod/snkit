@@ -273,6 +273,22 @@ says where anything is: it neither joins lines nor keeps them apart, and
 nodes do not carry it. An operation that makes a new vertex, such as a split
 or an intersection, interpolates Z and M for it as recent versions of GEOS do.
 
+Nodes within a tolerance of one another merge into one node at the middle of
+the group, which is the mean of where its nodes are. On a geographic CRS the
+mean is taken of the nodes as points on the sphere, and the search places
+them on a grid in three dimensions, so neither has a special case at the
+antimeridian or the poles. Nodes are grouped by chaining, so a group can be
+wider than the tolerance, and the result does not depend on the order of the
+nodes.
+
+The match lists the distance from each node to the middle. The edit uses
+those distances and that place as they are given, so a caller can change
+either. An end of an edge at a node no further than the tolerance from the
+middle is moved there. An end further away keeps its vertex and gains one at
+the middle, which keeps the shape of the edge. The new vertex has the M of
+the end it extends. Edges keep their IDs, since moving an end by less than a
+tolerance does not make a different edge.
+
 A zero-length edge is valid. When an operation creates one junction at a
 point, a zero-length edge at that point attaches to the single node and
 becomes a self-loop.

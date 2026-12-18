@@ -80,6 +80,10 @@ still works as before. In place of its `by` option, filter or cut the chains
 that `match_through_nodes` returns before merging them. Attributes are reduced
 by a rule for each column, given as `reducers={"column": "rule"}`.
 
+`snkit.network.match_near_nodes` and `merge_nodes` merge nodes that are within
+a tolerance of one another, on a strict network. On a geographic coordinate
+reference system the tolerance is in metres.
+
 A `Network` can be created as directed, with `directed=True`. The functions of
 snkit 1 do not read the setting, and the networks they return are undirected.
 
