@@ -11,7 +11,7 @@ use arrow::compute::{cast, take};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
-use crate::geometry::{self, Dimensions};
+use crate::geometry::{self, Dimension};
 use crate::network::{Network, Table};
 
 /// A place as a key: X and Y, and Z if there is one. Negative zero equals
@@ -32,20 +32,17 @@ struct LineColumn<'a> {
 }
 
 impl<'a> LineColumn<'a> {
-    fn new(array: &'a dyn Array) -> (Self, Dimensions) {
+    fn new(array: &'a dyn Array, dimension: Dimension) -> Self {
         let list = array
             .as_any()
             .downcast_ref::<ListArray>()
             .expect("strict edges hold lines");
-        let (coords, dimensions) =
-            geometry::strict_coordinates(list.values().as_ref()).expect("strict edges hold lines");
-        let lines = Self {
+        Self {
             offsets: list.value_offsets(),
-            coords,
-            size: dimensions.size(),
-            place_size: dimensions.place_size(),
-        };
-        (lines, dimensions)
+            coords: geometry::strict_coordinates(list.values().as_ref()).expect("strict edges hold lines"),
+            size: dimension.size(),
+            place_size: geometry::place(dimension).size(),
+        }
     }
 
     /// How many vertices line `row` has.
@@ -79,6 +76,13 @@ fn unsigned(batch: &RecordBatch, index: usize) -> &UInt64Array {
     column.expect("the topology columns of a strict network are unsigned")
 }
 
+/// The position of the geometry column of a table of a strict network, and its dimensions.
+fn strict_geometry(table: &Table) -> (usize, Dimension) {
+    let index = table.geometry().expect("a strict network has geometry");
+    let dimension = geometry::strict_dimension(table.schema().field(index));
+    (index, dimension.expect("a strict network holds points and lines"))
+}
+
 fn column_index(table: &Table, name: &str) -> usize {
     table
         .schema()
@@ -107,22 +111,25 @@ pub(crate) fn shared_vertices(network: &Network) -> Table {
     let (nodes, edges) = (network.nodes(), network.edges());
     let mut seen: HashMap<Place, Seen> = HashMap::new();
 
-    let (id_index, point_index) = (column_index(nodes, "id"), nodes.geometry().expect("strict"));
+    let (id_index, (point_index, node_dimension)) = (column_index(nodes, "id"), strict_geometry(nodes));
+    let place_size = geometry::place(node_dimension).size();
     for batch in nodes.batches() {
         let ids = unsigned(batch, id_index);
-        let (coords, dimensions) =
-            geometry::strict_coordinates(batch.column(point_index).as_ref()).expect("strict");
-        for (id, point) in ids.values().iter().zip(coords.chunks_exact(dimensions.size())) {
-            let at = seen.entry(place(&point[..dimensions.place_size()])).or_default();
+        let coords = geometry::strict_coordinates(batch.column(point_index).as_ref()).expect("strict");
+        for (id, point) in ids
+            .values()
+            .iter()
+            .zip(coords.chunks_exact(node_dimension.size()))
+        {
+            let at = seen.entry(place(&point[..place_size])).or_default();
             at.node = Some(at.node.map_or(*id, |node| node.min(*id)));
         }
     }
 
-    let (id_index, line_index) = (column_index(edges, "id"), edges.geometry().expect("strict"));
-    let mut has_z = false;
+    let (id_index, (line_index, dimension)) = (column_index(edges, "id"), strict_geometry(edges));
+    let has_z = geometry::has_z(dimension);
     for batch in edges.batches() {
-        let (lines, dimensions) = LineColumn::new(batch.column(line_index).as_ref());
-        has_z = dimensions.has_z();
+        let lines = LineColumn::new(batch.column(line_index).as_ref(), dimension);
         for row in 0..batch.num_rows() {
             for (_, at) in lines.runs(row) {
                 let at = seen.entry(at).or_default();
@@ -135,7 +142,7 @@ pub(crate) fn shared_vertices(network: &Network) -> Table {
     let (mut x, mut y, mut z) = (Vec::new(), Vec::new(), Vec::new());
     for batch in edges.batches() {
         let ids = unsigned(batch, id_index);
-        let (lines, _) = LineColumn::new(batch.column(line_index).as_ref());
+        let lines = LineColumn::new(batch.column(line_index).as_ref(), dimension);
         for row in 0..batch.num_rows() {
             let last_run = lines.runs(row).last().map(|(first, _)| first);
             for (first, at) in lines.runs(row).skip(1) {
@@ -260,19 +267,18 @@ pub(crate) fn split_at_vertices(network: &Network, splits: &Table) -> Result<(Ta
             named.insert(node, None);
         }
     }
-    let (id_index, point_index) = (column_index(nodes, "id"), nodes.geometry().expect("strict"));
-    let point_field = nodes.schema().field(point_index);
-    let node_dimensions = geometry::strict_dimensions(point_field).expect("strict");
+    let (id_index, (point_index, node_dimension)) = (column_index(nodes, "id"), strict_geometry(nodes));
+    let place_size = geometry::place(node_dimension).size();
     for batch in nodes.batches() {
         let ids = unsigned(batch, id_index);
-        let (coords, _) = geometry::strict_coordinates(batch.column(point_index).as_ref()).expect("strict");
+        let coords = geometry::strict_coordinates(batch.column(point_index).as_ref()).expect("strict");
         for (id, point) in ids
             .values()
             .iter()
-            .zip(coords.chunks_exact(node_dimensions.size()))
+            .zip(coords.chunks_exact(node_dimension.size()))
         {
             if let Some(at) = named.get_mut(id) {
-                *at = Some(place(&point[..node_dimensions.place_size()]));
+                *at = Some(place(&point[..place_size]));
             }
         }
     }
@@ -288,8 +294,8 @@ pub(crate) fn split_at_vertices(network: &Network, splits: &Table) -> Result<(Ta
         column_index(edges, "from_id"),
         column_index(edges, "to_id"),
     );
-    let line_index = edges.geometry().expect("strict");
-    let line_field = edges.schema().field(line_index);
+    let (line_index, dimension) = strict_geometry(edges);
+    let size = dimension.size();
     let mut new_node_at: HashMap<Place, u64> = HashMap::new();
     let mut new_node_coords: Vec<f64> = Vec::new();
     let mut new_node_ids = Vec::new();
@@ -302,8 +308,7 @@ pub(crate) fn split_at_vertices(network: &Network, splits: &Table) -> Result<(Ta
             continue;
         }
         let (from, to) = (unsigned(batch, from_index), unsigned(batch, to_index));
-        let (lines, dimensions) = LineColumn::new(batch.column(line_index).as_ref());
-        let size = dimensions.size();
+        let lines = LineColumn::new(batch.column(line_index).as_ref(), dimension);
         let (mut rows, mut new_ids, mut new_from, mut new_to) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut coords = Vec::with_capacity(lines.coords.len());
@@ -394,7 +399,7 @@ pub(crate) fn split_at_vertices(network: &Network, splits: &Table) -> Result<(Ta
         columns[id_index] = Arc::new(UInt64Array::from(new_ids));
         columns[from_index] = Arc::new(UInt64Array::from(new_from));
         columns[to_index] = Arc::new(UInt64Array::from(new_to));
-        columns[line_index] = geometry::line_array(coords, offsets, dimensions);
+        columns[line_index] = geometry::line_array(coords, offsets, dimension);
         batches
             .push(RecordBatch::try_new(edges.schema().clone(), columns).map_err(|error| error.to_string())?);
     }
@@ -407,17 +412,14 @@ pub(crate) fn split_at_vertices(network: &Network, splits: &Table) -> Result<(Ta
         unknown.sort_unstable();
         return Err(format!("splits: edge {} is not the id of an edge", unknown[0]));
     }
-    debug_assert_eq!(
-        geometry::strict_dimensions(line_field).map(Dimensions::place),
-        Some(node_dimensions.place())
-    );
+    debug_assert_eq!(geometry::place(dimension), geometry::place(node_dimension));
     let new_edges = Table::from_parts(edges.schema().clone(), batches, Some(line_index));
 
     // the nodes, with the new nodes after them
     let new_nodes = if new_node_ids.is_empty() {
         nodes.clone()
     } else {
-        if node_dimensions.has_m() {
+        if geometry::has_m(node_dimension) {
             return Err(
                 "the nodes have M coordinates, which a new node cannot be given: remove M from the nodes"
                     .to_string(),
@@ -453,7 +455,7 @@ pub(crate) fn split_at_vertices(network: &Network, splits: &Table) -> Result<(Ta
             .map(|field| new_null_array(field.data_type(), count))
             .collect();
         columns[id_index] = Arc::new(UInt64Array::from_iter_values(new_node_ids));
-        columns[point_index] = geometry::point_array(new_node_coords, node_dimensions);
+        columns[point_index] = geometry::point_array(new_node_coords, node_dimension);
         batches.push(RecordBatch::try_new(schema.clone(), columns).map_err(|error| error.to_string())?);
         Table::from_parts(schema, batches, Some(point_index))
     };

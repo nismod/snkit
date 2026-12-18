@@ -42,7 +42,9 @@ paths that 2.0 does not take:
 ## The network model
 
 The core is written in Rust and exchanges data as Arrow, with geometry as
-GeoArrow.
+GeoArrow. It takes the GeoArrow types and their metadata from the
+`geoarrow-schema` crate, and reads and writes well-known binary (WKB) with the
+`wkb` crate.
 
 A network is an immutable value that holds a table of nodes and a table of
 edges. Topology IDs are unsigned 64-bit integers that snkit assigns. IDs from

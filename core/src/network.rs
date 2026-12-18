@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
-use crate::geometry::{self, Encoding};
+use crate::geometry::{self, GeoArrowType};
 use crate::report::Report;
 use crate::{construct, split, strict};
 
@@ -93,8 +93,8 @@ impl Table {
             return Ok(self.clone());
         };
         let field = self.schema.field(index);
-        let encoding = match geometry::encoding(field) {
-            Some(encoding @ (Encoding::Point | Encoding::LineString)) => encoding,
+        let kind = match geometry::geoarrow_type(field) {
+            Ok(kind @ (GeoArrowType::Point(_) | GeoArrowType::LineString(_))) => kind,
             _ => return Ok(self.clone()),
         };
         let mut fields: Vec<_> = self.schema.fields().iter().cloned().collect();
@@ -103,7 +103,7 @@ impl Table {
         let mut batches = Vec::with_capacity(self.batches.len());
         for batch in &self.batches {
             let mut columns = batch.columns().to_vec();
-            columns[index] = Arc::new(geometry::to_wkb(columns[index].as_ref(), &encoding)?);
+            columns[index] = Arc::new(geometry::to_wkb(columns[index].as_ref(), &kind)?);
             batches.push(RecordBatch::try_new(schema.clone(), columns).map_err(|e| e.to_string())?);
         }
         Ok(Table {

@@ -6,8 +6,12 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, BinaryArray, Int64Array, ListArray, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use snkit_core::geometry::{self, Encoding, EXTENSION_METADATA, EXTENSION_NAME};
+use snkit_core::geometry::{self, Dimension, GeoArrowType};
 use snkit_core::{Network, Table};
+
+/// The keys of field metadata that hold the name and the metadata of an Arrow extension type.
+const EXTENSION_NAME: &str = "ARROW:extension:name";
+const EXTENSION_METADATA: &str = "ARROW:extension:metadata";
 
 fn wkb_point(xy: [f64; 2]) -> Vec<u8> {
     let mut bytes = vec![1, 1, 0, 0, 0];
@@ -143,14 +147,17 @@ fn a_valid_network_becomes_strict_and_keeps_its_values() {
     // the geometry is now GeoArrow, with the same name, CRS and coordinates
     let nodes = strict.nodes();
     let field = nodes.schema().field(nodes.geometry().unwrap());
-    assert_eq!(geometry::encoding(field), Some(Encoding::Point));
+    assert!(matches!(
+        geometry::geoarrow_type(field),
+        Ok(GeoArrowType::Point(_))
+    ));
     assert_eq!(geometry::crs(field), Some("EPSG:27700".into()));
     assert_eq!(nodes.geometry_name(), Some("geometry"));
     let edges = strict.edges();
-    assert_eq!(
-        geometry::encoding(edges.schema().field(3)),
-        Some(Encoding::LineString)
-    );
+    assert!(matches!(
+        geometry::geoarrow_type(edges.schema().field(3)),
+        Ok(GeoArrowType::LineString(_))
+    ));
     assert_eq!((nodes.num_rows(), edges.num_rows()), (3, 3));
     assert_eq!(edges.batches().len(), 2);
     let second = edges.batches()[1]
@@ -347,10 +354,7 @@ fn valid_with_z() -> Parts {
 fn z_is_part_of_where_a_node_is() {
     let strict = network(&valid_with_z()).to_strict().unwrap();
     let field = strict.nodes().schema().field(strict.nodes().geometry().unwrap());
-    assert_eq!(
-        geometry::strict_dimensions(field),
-        Some(geometry::Dimensions::Xyz)
-    );
+    assert_eq!(geometry::strict_dimension(field), Some(Dimension::XYZ));
     let written = strict.edges().with_wkb_geometry().unwrap();
     let given = network(&valid_with_z());
     assert_eq!(

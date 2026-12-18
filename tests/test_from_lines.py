@@ -257,6 +257,12 @@ def test_the_geometry_column_keeps_its_name_and_other_inputs_are_taken():
 
     with pytest.raises(ValueError, match="lines: no geometry column"):
         from_lines(table)
+    # a list of coordinates is taken as lines only when it is marked as GeoArrow
+    native = pa.table(lines.to_arrow(geometry_encoding="geoarrow"))
+    assert from_lines(native).is_strict
+    unmarked = pa.table({"shape": native["shape"]})
+    with pytest.raises(ValueError, match="lines: geometry column has type .*, which is not geometry"):
+        from_lines(unmarked, geometry="shape")
     with pytest.raises(TypeError, match="expected a GeoDataFrame"):
         from_lines([LineString([(0, 0), (1, 1)])])
 

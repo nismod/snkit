@@ -7,7 +7,7 @@ use arrow::array::{Array, ArrayRef, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
-use crate::geometry::{self, Dimensions, Lines, Points};
+use crate::geometry::{self, Column, Dimension, Lines, Points};
 use crate::network::Table;
 use crate::report::Report;
 
@@ -61,10 +61,6 @@ fn unique(ids: &[Option<u64>], name: &'static str, report: &mut Report) -> HashM
     rows
 }
 
-fn finite(xy: &[f64]) -> bool {
-    xy.iter().all(|number| number.is_finite())
-}
-
 /// The geometry field of a table, or `None` with a report if there is none.
 fn geometry_field<'a>(
     table: &'a Table,
@@ -109,34 +105,15 @@ pub(crate) fn check(nodes: &Table, edges: &Table, report: &mut Report) -> Option
     let node_rows = node_ids.as_deref().map(|ids| unique(ids, NODES, report));
     let node_geometry = geometry_field(nodes, NODES, report);
     let mut node_points: Vec<Points> = Vec::new();
-    let mut node_dimensions = None;
+    let mut node_dimension = None;
     if let Some((index, field)) = node_geometry {
-        let encoding = geometry::encoding(field);
-        let mut base = 0;
-        for batch in nodes.batches() {
-            let column = batch.column(index).as_ref();
-            let read = match &encoding {
-                Some(encoding) => geometry::read_points(column, encoding, node_dimensions, |row, flaw| {
-                    report.row(NODES, &flaw.describe("point"), (base + row) as u64)
-                }),
-                None => Err(format!("geometry column has type {}", column.data_type())),
-            };
-            let mut points = match read {
-                Ok(points) => points,
-                Err(message) => {
-                    report.whole(Some(NODES), message);
-                    break;
-                }
-            };
-            for row in 0..points.ok.len() {
-                if points.ok[row] && !finite(points.point(row)) {
-                    report.row(NODES, "a coordinate that is not finite", (base + row) as u64);
-                    points.ok[row] = false;
-                }
-            }
-            base += points.ok.len();
-            node_dimensions = node_dimensions.or(points.dimensions);
-            node_points.push(points);
+        let arrays = nodes.batches().iter().map(|batch| batch.column(index));
+        let read = geometry::read_points(field, arrays, |row, flaw| {
+            report.row(NODES, &flaw.describe("point"), row as u64)
+        });
+        match read {
+            Ok(Column { batches, dimension }) => (node_points, node_dimension) = (batches, dimension),
+            Err(message) => report.whole(Some(NODES), message),
         }
     }
 
@@ -149,41 +126,21 @@ pub(crate) fn check(nodes: &Table, edges: &Table, report: &mut Report) -> Option
     let to = ids(edges, EDGES, "to_id", report);
     let edge_geometry = geometry_field(edges, EDGES, report);
     let mut edge_lines: Vec<Lines> = Vec::new();
-    let mut edge_dimensions = None;
+    let mut edge_dimension = None;
     if let Some((index, field)) = edge_geometry {
-        let encoding = geometry::encoding(field);
-        let mut base = 0;
-        for batch in edges.batches() {
-            let column = batch.column(index).as_ref();
-            let read = match &encoding {
-                Some(encoding) => geometry::read_lines(column, encoding, edge_dimensions, |row, flaw| {
-                    report.row(EDGES, &flaw.describe("line"), (base + row) as u64)
-                }),
-                None => Err(format!("geometry column has type {}", column.data_type())),
-            };
-            let mut lines = match read {
-                Ok(lines) => lines,
-                Err(message) => {
-                    report.whole(Some(EDGES), message);
-                    break;
-                }
-            };
-            for row in 0..lines.ok.len() {
-                if lines.ok[row] && !finite(lines.line(row)) {
-                    report.row(EDGES, "a coordinate that is not finite", (base + row) as u64);
-                    lines.ok[row] = false;
-                }
-            }
-            base += lines.ok.len();
-            edge_dimensions = edge_dimensions.or(lines.dimensions);
-            edge_lines.push(lines);
+        let arrays = edges.batches().iter().map(|batch| batch.column(index));
+        let read = geometry::read_lines(field, arrays, |row, flaw| {
+            report.row(EDGES, &flaw.describe("line"), row as u64)
+        });
+        match read {
+            Ok(Column { batches, dimension }) => (edge_lines, edge_dimension) = (batches, dimension),
+            Err(message) => report.whole(Some(EDGES), message),
         }
     }
 
     // Z is part of where a vertex is, so nodes and edges both have it or neither does
-    let same_place = match (node_dimensions, edge_dimensions) {
-        (Some(node), Some(edge)) if node.has_z() != edge.has_z() => {
-            let (node, edge) = (node.name(), edge.name());
+    let same_place = match (node_dimension, edge_dimension) {
+        (Some(node), Some(edge)) if geometry::has_z(node) != geometry::has_z(edge) => {
             report.whole(
                 None,
                 format!("nodes have {node} coordinates and edges have {edge}: both need Z, or neither"),
@@ -196,14 +153,14 @@ pub(crate) fn check(nodes: &Table, edges: &Table, report: &mut Report) -> Option
     // each end of an edge is a node, and the line meets the point of that node
     if let Some(node_rows) = &node_rows {
         // where each node is, by its row: its numbers without M
-        let place_size = node_dimensions.map_or(2, Dimensions::place_size);
+        let place_size = node_dimension.map_or(2, |node| geometry::place(node).size());
         let mut node_place: Vec<Option<&[f64]>> = Vec::new();
         for points in &node_points {
             for row in 0..points.ok.len() {
                 node_place.push(points.ok[row].then(|| &points.point(row)[..place_size]));
             }
         }
-        let size = edge_dimensions.map_or(2, Dimensions::size);
+        let size = edge_dimension.map_or(2, |edge| edge.size());
         let ends = [(&from, "from_id", "start"), (&to, "to_id", "end")];
         for (ids, column, end) in ends {
             let Some(ids) = ids else { continue };
@@ -257,29 +214,28 @@ pub(crate) fn check(nodes: &Table, edges: &Table, report: &mut Report) -> Option
     else {
         unreachable!("a table without a geometry column was reported");
     };
-    // a table with no rows takes its Z from the other table
-    let node_dimensions =
-        node_dimensions.unwrap_or(edge_dimensions.map_or(Dimensions::Xy, Dimensions::place));
-    let edge_dimensions = edge_dimensions.unwrap_or(node_dimensions.place());
+    // a table whose dimensions are not known, since it has no rows, takes its Z from the other table
+    let node_dimension = node_dimension.unwrap_or(edge_dimension.map_or(Dimension::XY, geometry::place));
+    let edge_dimension = edge_dimension.unwrap_or(geometry::place(node_dimension));
     let points = node_points
         .into_iter()
-        .map(|points| geometry::point_array(points.coords, node_dimensions))
+        .map(|points| geometry::point_array(points.coords, node_dimension))
         .collect();
     let lines = edge_lines
         .into_iter()
-        .map(|lines| geometry::line_array(lines.coords, lines.offsets, edge_dimensions))
+        .map(|lines| geometry::line_array(lines.coords, lines.offsets, edge_dimension))
         .collect();
     Some((
         replace_geometry(
             nodes,
             node_index,
-            geometry::point_field(node_field, node_dimensions),
+            geometry::point_field(node_field, node_dimension),
             points,
         ),
         replace_geometry(
             edges,
             edge_index,
-            geometry::line_field(edge_field, edge_dimensions),
+            geometry::line_field(edge_field, edge_dimension),
             lines,
         ),
     ))

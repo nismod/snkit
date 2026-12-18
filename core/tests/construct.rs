@@ -7,8 +7,12 @@ use arrow::array::{Array, ArrayRef, BinaryArray, FixedSizeListArray, Float64Arra
 use arrow::array::{ListArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use snkit_core::geometry::{self, Encoding, EXTENSION_METADATA, EXTENSION_NAME};
+use snkit_core::geometry::{self, Dimension, GeoArrowType};
 use snkit_core::{Network, Table};
+
+/// The keys of field metadata that hold the name and the metadata of an Arrow extension type.
+const EXTENSION_NAME: &str = "ARROW:extension:name";
+const EXTENSION_METADATA: &str = "ARROW:extension:metadata";
 
 fn wkb_line(xy: &[f64]) -> Option<Vec<u8>> {
     let mut bytes = vec![1, 2, 0, 0, 0];
@@ -177,7 +181,10 @@ fn lines_join_at_equal_ends() {
         assert_eq!(geometry::crs(field), Some("EPSG:27700".into()));
     }
     let field = edges.schema().field(4);
-    assert_eq!(geometry::encoding(field), Some(Encoding::LineString));
+    assert!(matches!(
+        geometry::geoarrow_type(field),
+        Ok(GeoArrowType::LineString(_))
+    ));
     let second = edges.batches()[0]
         .column(4)
         .as_any()
@@ -412,8 +419,8 @@ fn wkb_line_with(code: u32, size: usize, numbers: &[f64]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn dimensions_of(table: &Table) -> Option<geometry::Dimensions> {
-    geometry::strict_dimensions(table.schema().field(table.geometry().unwrap()))
+fn dimensions_of(table: &Table) -> Option<Dimension> {
+    geometry::strict_dimension(table.schema().field(table.geometry().unwrap()))
 }
 
 #[test]
@@ -433,8 +440,8 @@ fn lines_with_z_join_where_z_is_equal_too() {
     assert_eq!(to[0], from[1]);
     assert_ne!(to[0], from[2]);
     assert_eq!(network.nodes().num_rows(), 5);
-    assert_eq!(dimensions_of(network.nodes()), Some(geometry::Dimensions::Xyz));
-    assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xyz));
+    assert_eq!(dimensions_of(network.nodes()), Some(Dimension::XYZ));
+    assert_eq!(dimensions_of(network.edges()), Some(Dimension::XYZ));
     assert_eq!(
         Network::new(network.nodes().clone(), network.edges().clone()).problems(),
         Vec::<String>::new()
@@ -457,8 +464,8 @@ fn m_is_kept_on_edges_and_does_not_keep_lines_apart() {
     );
     assert_eq!(network.nodes().num_rows(), 3);
     // nodes have Z and no M; edges keep every number
-    assert_eq!(dimensions_of(network.nodes()), Some(geometry::Dimensions::Xyz));
-    assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xyzm));
+    assert_eq!(dimensions_of(network.nodes()), Some(Dimension::XYZ));
+    assert_eq!(dimensions_of(network.edges()), Some(Dimension::XYZM));
     let written = network.edges().with_wkb_geometry().unwrap();
     assert_eq!(
         given.batches()[0].column(1).to_data(),
@@ -476,8 +483,8 @@ fn m_is_kept_on_edges_and_does_not_keep_lines_apart() {
     ];
     let network = Network::from_lines(&lines(flat, 8)).unwrap();
     assert_eq!(network.nodes().num_rows(), 3);
-    assert_eq!(dimensions_of(network.nodes()), Some(geometry::Dimensions::Xy));
-    assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xym));
+    assert_eq!(dimensions_of(network.nodes()), Some(Dimension::XY));
+    assert_eq!(dimensions_of(network.edges()), Some(Dimension::XYM));
 }
 
 #[test]
@@ -506,6 +513,6 @@ fn lines_of_mixed_dimensions_are_refused() {
         wkb_line(&[1.0, 0.0, 2.0, 0.0]),
     ];
     let network = Network::from_lines(&lines(flat, 2)).unwrap();
-    assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xy));
+    assert_eq!(dimensions_of(network.edges()), Some(Dimension::XY));
     assert_eq!(network.nodes().num_rows(), 3);
 }

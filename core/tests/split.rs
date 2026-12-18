@@ -8,8 +8,11 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use snkit_core::geometry::{EXTENSION_METADATA, EXTENSION_NAME};
 use snkit_core::{Network, Table};
+
+/// The keys of field metadata that hold the name and the metadata of an Arrow extension type.
+const EXTENSION_NAME: &str = "ARROW:extension:name";
+const EXTENSION_METADATA: &str = "ARROW:extension:metadata";
 
 /// ISO WKB for a line of `size` numbers a vertex.
 fn wkb_line(size: usize, numbers: &[f64]) -> Vec<u8> {
