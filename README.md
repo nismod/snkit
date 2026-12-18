@@ -6,6 +6,10 @@
 [![Poster](https://img.shields.io/badge/poster-10.6084%2Fm9.figshare.11864826.v1-purple)](https://doi.org/10.6084/m9.figshare.11864826.v1)
 [![Conda Forge version](https://anaconda.org/conda-forge/snkit/badges/version.svg)](https://anaconda.org/conda-forge/snkit)
 
+<p align="center">
+<img src="./docs/source/_static/logo-snkit.png" />
+</p>
+
 # snkit - a spatial networks toolkit
 
 /ˈsnɪkɪt/ – sounds like [snicket](https://en.oxforddictionaries.com/definition/snicket) (noun,
