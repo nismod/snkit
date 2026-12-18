@@ -6,15 +6,19 @@ The default is Hypothesis' own (100 examples), which is what CI should run.
 
 import os
 
-import geopandas
-from hypothesis import settings
-from shapely.geometry import LineString
+import warnings
 
-# Use each CRS the strategies draw once, before any test runs. The first use loads
-# pyproj and its database, which on a cold CI runner takes seconds; counted as input
-# generation, it fails Hypothesis' too_slow health check on whichever test draws first.
-for crs in ["EPSG:4326", "EPSG:27700"]:
-    geopandas.GeoDataFrame(geometry=[LineString([(0, 0), (1, 1)])], crs=crs)
+from hypothesis import settings
+from hypothesis import strategies as st
+from hypothesis.errors import NonInteractiveExampleWarning
+
+# Draw text once before any test runs. The first draw builds Hypothesis' table of
+# Unicode characters, which on a fresh CI runner under coverage takes over a second;
+# counted as input generation, it fails the too_slow health check of whichever test
+# draws text first.
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", NonInteractiveExampleWarning)
+    st.text().example()
 
 settings.register_profile("quick", max_examples=10)
 settings.register_profile("thorough", max_examples=1000, deadline=None)
