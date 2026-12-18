@@ -9,7 +9,7 @@ import geopandas
 import numpy as np
 import pytest
 import shapely
-from helpers import arrow_options, assert_same_frame, place, to_arrow
+from helpers import arrow_options, assert_same_frame, place, problems, to_arrow
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from shapely.geometry import LineString, MultiPoint, Point, Polygon
@@ -59,12 +59,12 @@ def test_a_valid_network_becomes_strict_and_keeps_every_value(tables, options):
     nodes, edges = tables
     loose = snkit.Network(to_arrow(nodes, **options), to_arrow(edges, **options))
     assert not loose.is_strict
-    assert loose.problems() == []
+    assert problems(loose) == []
 
     strict = loose.to_strict()
 
     assert strict.is_strict and not loose.is_strict
-    assert strict.problems() == []
+    assert problems(strict) == []
     assert_same_frame(strict.nodes, nodes)
     assert_same_frame(strict.edges, edges)
     assert extension_name(strict.nodes_arrow) == b"geoarrow.point"
@@ -198,9 +198,9 @@ def test_a_network_with_one_invariant_broken_is_refused(break_it, needs, problem
     with pytest.raises(ValueError, match="the network is not strict") as refused:
         loose.to_strict()
 
-    problems = loose.problems()
-    assert any(problem in found for found in problems), problems
-    assert str(refused.value) == "the network is not strict:\n- " + "\n- ".join(problems)
+    found = problems(loose)
+    assert any(problem in message for message in found), found
+    assert str(refused.value) == "the network is not strict:\n- " + "\n- ".join(found)
     # the loose network still holds what it was given
     assert not loose.is_strict
     assert_same_frame(loose.nodes, nodes)
@@ -211,16 +211,16 @@ def test_a_network_with_one_invariant_broken_is_refused(break_it, needs, problem
 def test_nodes_and_edges_must_share_a_crs(tables):
     nodes, edges = tables
     edges = edges.set_crs("EPSG:3857", allow_override=True)
-    problems = snkit.Network(nodes, edges).problems()
-    assert problems == ["nodes and edges have different coordinate reference systems"]
+    found = problems(snkit.Network(nodes, edges))
+    assert found == ["nodes and edges have different coordinate reference systems"]
 
 
 @given(valid_tables(), st.sampled_from(["int64", "float64", "str"]))
 def test_ids_must_be_unsigned_integers(tables, dtype):
     nodes, edges = tables
     nodes["id"] = (nodes["id"] % 1000).astype(dtype)
-    problems = snkit.Network(nodes, edges).problems()
-    assert problems[0].startswith("nodes: 'id' must be unsigned 64-bit integers, found ")
+    found = problems(snkit.Network(nodes, edges))
+    assert found[0].startswith("nodes: 'id' must be unsigned 64-bit integers, found ")
 
 
 def test_empty_geometries_are_refused():
@@ -229,7 +229,7 @@ def test_empty_geometries_are_refused():
         {"id": np.array([1], dtype="uint64"), "from_id": np.array([2], dtype="uint64"), "to_id": [2]},
         geometry=[LineString()],
     ).astype({"to_id": "uint64"})
-    assert snkit.Network(nodes, edges).problems() == [
+    assert problems(snkit.Network(nodes, edges)) == [
         "nodes: 1 row with an empty geometry (0)",
         "edges: 1 row with an empty geometry (0)",
     ]
@@ -244,6 +244,6 @@ def test_many_rows_with_one_problem_are_counted():
         {"id": np.array([], dtype="uint64"), "from_id": np.array([], dtype="uint64"), "to_id": []},
         geometry=[],
     ).astype({"to_id": "uint64"})
-    assert snkit.Network(nodes, edges).problems() == [
+    assert problems(snkit.Network(nodes, edges)) == [
         "nodes: 39 rows with an id that an earlier row has (1, 2, 3, 4, 5, ...)"
     ]

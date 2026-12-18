@@ -1,17 +1,20 @@
 //! snkit: spatial networks data cleaning toolkit
 //!
-//! A [`Network`] is loose when it is created: it stores the tables it is
-//! given. [`Network::to_strict`] checks the invariants of a strict network and
-//! returns a strict network, or the list of problems found.
-//! [`Network::from_lines`] constructs a strict network from lines.
+//! A [`Network`] holds nodes and edges that form a consistent topology.
+//! [`Network::from_tables`] checks tables of nodes and edges and returns a
+//! network, and [`Network::from_lines`] constructs one from lines. Each
+//! returns every problem found, as [`Problems`], if the input is refused.
 
 mod construct;
 pub mod geometry;
-pub mod network;
+mod network;
+mod problems;
 #[cfg(feature = "python")]
 mod python;
-mod report;
 mod split;
 mod strict;
+mod table;
 
-pub use network::{InvalidLines, Network, NotStrict, Refused, Table};
+pub use network::Network;
+pub use problems::Problems;
+pub use table::Table;

@@ -79,16 +79,17 @@ Number = Union[int, float]
 class Network:
     """A Network is composed of nodes (points in space) and edges (lines)
 
-    The network holds its tables in the compiled core as Arrow. `nodes` and
-    `edges` each build a new GeoDataFrame from those tables on every access,
-    so changing a returned frame does not change the network. To change the
-    network, assign a whole table::
+    The network holds its tables as Arrow. `nodes` and `edges` each build a
+    new GeoDataFrame from those tables on every access, so changing a
+    returned frame does not change the network. To change the network, assign
+    a whole table::
 
         network.edges = network.edges.assign(speed=50)
 
     A network is *loose* when it is created: the tables are stored as given
     and nothing is checked or cleaned. `to_strict` checks that the tables are
-    a consistent topology and returns a *strict* network.
+    a consistent topology and returns a *strict* network, which the compiled
+    core holds. Assigning a table to a strict network makes it loose again.
 
     Parameters
     ----------
@@ -102,15 +103,27 @@ class Network:
 
     def __init__(self, nodes: Optional[Any] = None, edges: Optional[Any] = None):
         """ """
-        nodes_table, nodes_geometry = _arrow.to_arrow(nodes)
-        edges_table, edges_geometry = _arrow.to_arrow(edges)
-        self._core = _core.Network(nodes_table, edges_table, nodes_geometry, edges_geometry)
+        self._core: Optional[_core.Network] = None
+        self._tables: Dict[str, Any] = {"nodes": _arrow.to_table(nodes), "edges": _arrow.to_table(edges)}
 
     @classmethod
-    def _wrap(cls, core: _core.Network) -> Network:
+    def _strict(cls, core: _core.Network) -> Network:
         network = cls.__new__(cls)
         network._core = core
+        network._tables = {}
         return network
+
+    def _table(self, which: str, wkb: bool = False) -> Any:
+        """A table of the network as Arrow. With ``wkb``, the geometry of a strict network is written as WKB."""
+        if self._core is None:
+            return self._tables[which]
+        return _arrow.from_stream(getattr(self._core, which)(wkb=wkb))
+
+    def _replace(self, which: str, table: Any) -> None:
+        """Replace one table, which leaves the network loose."""
+        tables = {"nodes": self._table("nodes"), "edges": self._table("edges")}
+        tables[which] = _arrow.to_table(table)
+        self._core, self._tables = None, tables
 
     @property
     def nodes(self) -> GeoDataFrame:
@@ -119,11 +132,11 @@ class Network:
         Each access converts the table, so read it once and keep the result
         when using it more than once. Assign a table to replace the nodes.
         """
-        return _arrow.to_frame(self._core, "nodes")
+        return _arrow.to_frame(self._table("nodes", wkb=True))
 
     @nodes.setter
     def nodes(self, nodes: Any) -> None:
-        self._core = self._core.with_nodes(*_arrow.to_arrow(nodes))
+        self._replace("nodes", nodes)
 
     @property
     def edges(self) -> GeoDataFrame:
@@ -132,30 +145,35 @@ class Network:
         Each access converts the table, so read it once and keep the result
         when using it more than once. Assign a table to replace the edges.
         """
-        return _arrow.to_frame(self._core, "edges")
+        return _arrow.to_frame(self._table("edges", wkb=True))
 
     @edges.setter
     def edges(self, edges: Any) -> None:
-        self._core = self._core.with_edges(*_arrow.to_arrow(edges))
+        self._replace("edges", edges)
 
     @property
     def nodes_arrow(self) -> Any:
-        """The nodes as a ``pyarrow.Table``, as the network holds them."""
-        return _arrow.to_table(self._core, "nodes")
+        """The nodes as a ``pyarrow.Table``.
+
+        A loose network gives the table it was given. A strict network gives
+        ``id``, then the attributes, then the geometry as GeoArrow points.
+        """
+        return self._table("nodes")
 
     @property
     def edges_arrow(self) -> Any:
-        """The edges as a ``pyarrow.Table``, as the network holds them."""
-        return _arrow.to_table(self._core, "edges")
+        """The edges as a ``pyarrow.Table``.
+
+        A loose network gives the table it was given. A strict network gives
+        ``id``, ``from_id`` and ``to_id``, then the attributes, then the
+        geometry as GeoArrow lines.
+        """
+        return self._table("edges")
 
     @property
     def is_strict(self) -> bool:
         """Whether the network has been checked as strict. See `to_strict`."""
-        return self._core.is_strict
-
-    def problems(self) -> List[str]:
-        """List what stops the network from being strict. A strict network has no problems."""
-        return self._core.problems()
+        return self._core is not None
 
     def problem_rows(self) -> Any:
         """List every row that stops the network from being strict, as a ``pyarrow.Table``.
@@ -166,9 +184,12 @@ class Network:
         null ``row``, and a problem with the network has a null ``table`` as
         well. A strict network gives an empty table.
 
-        `problems` gives the same problems as one message for each kind.
+        The error that `to_strict` raises lists the same problems, with a
+        count and the first few rows of each kind.
         """
-        return _arrow.from_stream(self._core.problem_rows())
+        if self._core is not None:
+            return _arrow.no_problems()
+        return _arrow.from_stream(_core.Network.problems(self._tables["nodes"], self._tables["edges"]))
 
     def to_strict(self) -> Network:
         """Check the network and return it as a strict network.
@@ -188,24 +209,32 @@ class Network:
           measure that is kept and never compared.
         - Nodes and edges have the same coordinate reference system.
 
-        No value changes. A strict network holds its geometry as GeoArrow
-        points and lines, whatever the encoding was.
+        No value changes. A strict network holds its topology and geometry
+        beside its attributes, which are every other column. Its tables have
+        ``id`` first, then ``from_id`` and ``to_id`` for edges, then the
+        attributes in the order given, then the geometry.
 
         Raises
         ------
         ValueError
-            If any rule is broken. The message lists every problem, as
-            `problems` does. `problem_rows` gives the row of each.
+            If any rule is broken. The message lists every problem.
+            `problem_rows` gives the row of each.
         """
-        return Network._wrap(self._core.to_strict())
+        if self._core is not None:
+            return self
+        return Network._strict(_core.Network(self._tables["nodes"], self._tables["edges"]))
 
     def __repr__(self) -> str:
-        state = "strict" if self.is_strict else "loose"
-        return f"<snkit.Network: {self._core.num_nodes} nodes, {self._core.num_edges} edges, {state}>"
+        if self._core is not None:
+            return f"<snkit.Network: {self._core.num_nodes} nodes, {self._core.num_edges} edges, strict>"
+        nodes, edges = self._tables["nodes"].num_rows, self._tables["edges"].num_rows
+        return f"<snkit.Network: {nodes} nodes, {edges} edges, loose>"
 
     def copy(self) -> Network:
         """Return a Network with the same nodes and edges"""
-        return Network._wrap(self._core)
+        network = Network.__new__(Network)
+        network._core, network._tables = self._core, dict(self._tables)
+        return network
 
     def set_crs(
         self,
@@ -287,10 +316,15 @@ class Network:
         edges : path, optional
             File to write the edges to. The edges are not written without it.
         """
-        if nodes is not None:
-            _arrow.write_parquet(self._core, "nodes", nodes, **kwargs)
-        if edges is not None:
-            _arrow.write_parquet(self._core, "edges", edges, **kwargs)
+        tables: List[Tuple[_arrow.Which, Optional[_arrow.Path]]] = [("nodes", nodes), ("edges", edges)]
+        for which, path in tables:
+            if path is None:
+                continue
+            types: List[str] = []
+            if self._core is not None:
+                held = self._table(which)
+                types = _arrow.strict_geometry_types(held.schema.field(_arrow.geometry_name(held)), which)
+            _arrow.write_parquet(self._table(which, wkb=True), path, types, **kwargs)
 
 
 def read_parquet(
@@ -312,9 +346,10 @@ def read_parquet(
     edges : path, optional
         File of edges. Without it the network has no edges.
     """
-    nodes_table, nodes_geometry = (None, None) if nodes is None else _arrow.read_parquet(nodes, **kwargs)
-    edges_table, edges_geometry = (None, None) if edges is None else _arrow.read_parquet(edges, **kwargs)
-    return Network._wrap(_core.Network(nodes_table, edges_table, nodes_geometry, edges_geometry))
+    return Network(
+        None if nodes is None else _arrow.read_parquet(nodes, **kwargs),
+        None if edges is None else _arrow.read_parquet(edges, **kwargs),
+    )
 
 
 def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
@@ -379,8 +414,7 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
     >>> bool(network.edges.to_id[0] == network.edges.from_id[1])
     True
     """
-    table, active_geometry = _arrow.to_arrow(lines)
-    return Network._wrap(_core.Network.from_lines(table, geometry or active_geometry))
+    return Network._strict(_core.Network.from_lines(_arrow.to_table(lines, geometry)))
 
 
 def line_problems(lines: Any, geometry: Optional[str] = None) -> Any:
@@ -411,8 +445,7 @@ def line_problems(lines: Any, geometry: Optional[str] = None) -> Any:
     >>> from_lines(lines.iloc[keep])
     <snkit.Network: 2 nodes, 1 edges, strict>
     """
-    table, active_geometry = _arrow.to_arrow(lines)
-    return _arrow.from_stream(_core.Network.line_problems(table, geometry or active_geometry))
+    return _arrow.from_stream(_core.Network.line_problems(_arrow.to_table(lines, geometry)))
 
 
 def match_shared_vertices(network: Network) -> Any:
@@ -453,7 +486,7 @@ def match_shared_vertices(network: Network) -> Any:
     >>> split_edges_at_vertices(network, shared)
     <snkit.Network: 4 nodes, 3 edges, strict>
     """
-    return _arrow.from_stream(network._core.shared_vertices())
+    return _arrow.from_stream(_strict_core(network, "finding shared vertices").shared_vertices())
 
 
 def split_edges_at_vertices(network: Network, splits: Any) -> Network:
@@ -501,10 +534,48 @@ def split_edges_at_vertices(network: Network, splits: Any) -> Network:
     ValueError
         If the network is not strict, or a row names an edge or node that
         does not exist, a vertex at an end of its line, a node that is not at
-        the vertex, or the same vertex twice. Nothing is applied.
+        the vertex, or the same vertex twice. The message lists every problem,
+        and nothing is applied. `split_problems` gives the row of each.
     """
-    table, _ = _arrow.to_arrow(splits)
-    return Network._wrap(network._core.split_edges_at_vertices(table))
+    core = _strict_core(network, "splitting edges")
+    return Network._strict(core.split_edges_at_vertices(_arrow.plain_table(splits)))
+
+
+def split_problems(network: Network, splits: Any) -> Any:
+    """List every row that stops `split_edges_at_vertices` from applying these splits, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table`` (always
+    ``splits``), ``row`` (the number of the row of the splits, from zero) and
+    ``problem``. A problem with the whole table has a null ``row``. The table
+    is empty if the splits can be applied.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    splits : Arrow table or pandas.DataFrame
+        The splits, as for `split_edges_at_vertices`.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> network = from_lines(geopandas.GeoSeries([LineString([(0, 0), (1, 0), (2, 0)])]))
+    >>> splits = pandas.DataFrame({"edge": [0, 0, 7], "vertex": [1, 2, 1]})
+    >>> split_problems(network, splits).to_pylist()  # doctest: +NORMALIZE_WHITESPACE
+    [{'table': 'splits', 'row': 1, 'problem': 'a vertex that is not between the ends of its line'},
+     {'table': 'splits', 'row': 2, 'problem': 'an edge that is not the id of an edge'}]
+    """
+    core = _strict_core(network, "splitting edges")
+    return _arrow.from_stream(core.split_problems(_arrow.plain_table(splits)))
+
+
+def _strict_core(network: Network, doing: str) -> _core.Network:
+    """The core of a strict network, or an error that says what needs one."""
+    if network._core is None:
+        raise ValueError(
+            f"{doing} needs a strict network: check this one with to_strict, or construct one with from_lines"
+        )
+    return network._core
 
 
 def read_file(

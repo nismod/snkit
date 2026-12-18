@@ -1,57 +1,12 @@
-//! A network becomes strict only when every invariant holds, and nothing changes when it does.
+//! Tables form a network only when every invariant holds, and nothing changes when they do.
 
-use std::collections::HashMap;
+mod common;
+
+use arrow::array::{ArrayRef, Int64Array};
+use arrow::datatypes::{DataType, Field};
+use common::*;
+use snkit_core::{Network, Problems, Table};
 use std::sync::Arc;
-
-use arrow::array::{Array, ArrayRef, BinaryArray, Int64Array, ListArray, StringArray, UInt64Array};
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
-use snkit_core::geometry::{self, Dimension, GeoArrowType};
-use snkit_core::{Network, Table};
-
-/// The keys of field metadata that hold the name and the metadata of an Arrow extension type.
-const EXTENSION_NAME: &str = "ARROW:extension:name";
-const EXTENSION_METADATA: &str = "ARROW:extension:metadata";
-
-fn wkb_point(xy: [f64; 2]) -> Vec<u8> {
-    let mut bytes = vec![1, 1, 0, 0, 0];
-    bytes.extend(xy.iter().flat_map(|number| number.to_le_bytes()));
-    bytes
-}
-
-fn wkb_line(xy: &[f64]) -> Vec<u8> {
-    let mut bytes = vec![1, 2, 0, 0, 0];
-    bytes.extend(((xy.len() / 2) as u32).to_le_bytes());
-    bytes.extend(xy.iter().flat_map(|number| number.to_le_bytes()));
-    bytes
-}
-
-fn geometry_field(crs: Option<&str>) -> Field {
-    let metadata = match crs {
-        Some(crs) => format!(r#"{{"crs": "{crs}"}}"#),
-        None => "{}".to_string(),
-    };
-    Field::new("geometry", DataType::Binary, true).with_metadata(HashMap::from([
-        (EXTENSION_NAME.to_string(), "geoarrow.wkb".to_string()),
-        (EXTENSION_METADATA.to_string(), metadata),
-    ]))
-}
-
-/// A table from columns, split into batches of at most `batch` rows.
-fn table(columns: Vec<(Field, ArrayRef)>, batch: usize) -> Table {
-    let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) = columns.into_iter().unzip();
-    let schema = Arc::new(Schema::new(fields));
-    let rows = arrays[0].len();
-    let mut batches = Vec::new();
-    let mut start = 0;
-    while start < rows {
-        let length = batch.min(rows - start);
-        let columns = arrays.iter().map(|array| array.slice(start, length)).collect();
-        batches.push(RecordBatch::try_new(schema.clone(), columns).unwrap());
-        start += length;
-    }
-    Table::try_new(schema, batches, None).unwrap()
-}
 
 struct Parts {
     node_ids: Vec<Option<u64>>,
@@ -70,16 +25,14 @@ struct Parts {
 fn valid() -> Parts {
     Parts {
         node_ids: vec![Some(7), Some(u64::MAX), Some(9)],
-        points: [[0.0, 0.0], [2.0, 1.0], [0.0, 0.0]]
-            .map(|xy| Some(wkb_point(xy)))
-            .to_vec(),
+        points: [[0.0, 0.0], [2.0, 1.0], [0.0, 0.0]].map(wkb_point).to_vec(),
         edge_ids: vec![Some(0), Some(5), Some(1)],
         from: vec![Some(7), Some(9), Some(u64::MAX)],
         to: vec![Some(u64::MAX), Some(9), Some(7)],
         lines: vec![
-            Some(wkb_line(&[0.0, 0.0, 1.0, 5.0, 2.0, 1.0])),
-            Some(wkb_line(&[0.0, 0.0, 0.0, 0.0])),
-            Some(wkb_line(&[2.0, 1.0, 0.0, 0.0])),
+            wkb_line(&[0.0, 0.0, 1.0, 5.0, 2.0, 1.0]),
+            wkb_line(&[0.0, 0.0, 0.0, 0.0]),
+            wkb_line(&[2.0, 1.0, 0.0, 0.0]),
         ],
         node_crs: Some("EPSG:27700"),
         edge_crs: Some("EPSG:27700"),
@@ -87,100 +40,87 @@ fn valid() -> Parts {
     }
 }
 
-fn unsigned(name: &str, values: &[Option<u64>]) -> (Field, ArrayRef) {
-    (
-        Field::new(name, DataType::UInt64, true),
-        Arc::new(UInt64Array::from(values.to_vec())),
-    )
-}
-
-fn network(parts: &Parts) -> Network {
-    let names: Vec<String> = (0..parts.node_ids.len()).map(|i| format!("node {i}")).collect();
+/// The tables of nodes and edges. The columns are not in the order a network gives them.
+fn tables(parts: &Parts) -> (Table, Table) {
+    let names = (0..parts.node_ids.len()).map(|i| format!("node {i}")).collect();
     let nodes = table(
         vec![
-            unsigned("id", &parts.node_ids),
             (
-                Field::new("name", DataType::Utf8, true),
-                Arc::new(StringArray::from(names)),
+                geometry_field("geometry", parts.node_crs),
+                binary(parts.points.clone()),
             ),
-            (
-                geometry_field(parts.node_crs),
-                Arc::new(BinaryArray::from_iter(parts.points.clone())),
-            ),
+            text_column("name", names),
+            unsigned_column("id", &parts.node_ids),
         ],
         parts.batch,
     );
+    let roads = (0..parts.edge_ids.len()).map(|i| format!("road {i}")).collect();
     let edges = table(
         vec![
-            unsigned("id", &parts.edge_ids),
-            unsigned("from_id", &parts.from),
-            unsigned("to_id", &parts.to),
+            unsigned_column("to_id", &parts.to),
+            text_column("road", roads),
+            unsigned_column("id", &parts.edge_ids),
             (
-                geometry_field(parts.edge_crs),
-                Arc::new(BinaryArray::from_iter(parts.lines.clone())),
+                geometry_field("geometry", parts.edge_crs),
+                binary(parts.lines.clone()),
             ),
+            unsigned_column("from_id", &parts.from),
         ],
         parts.batch,
     );
-    Network::new(nodes, edges)
+    (nodes, edges)
+}
+
+fn network(parts: &Parts) -> Result<Network, Problems> {
+    let (nodes, edges) = tables(parts);
+    Network::from_tables(&nodes, &edges)
 }
 
 fn problems(change: impl FnOnce(&mut Parts)) -> Vec<String> {
     let mut parts = valid();
     change(&mut parts);
-    let network = network(&parts);
-    let error = network.to_strict().expect_err("the network should not be strict");
-    assert_eq!(error.problems, network.problems());
-    assert!(!network.is_strict());
-    error.problems
+    let checked = network(&parts);
+    assert!(checked.is_err(), "the tables should not form a network");
+    messages(&checked)
 }
 
 #[test]
-fn a_valid_network_becomes_strict_and_keeps_its_values() {
-    let loose = network(&valid());
-    assert!(!loose.is_strict());
-    assert!(loose.problems().is_empty());
-    let strict = loose.to_strict().unwrap();
-    assert!(strict.is_strict() && !loose.is_strict());
-    assert!(strict.to_strict().unwrap().is_strict());
+fn valid_tables_form_a_network_that_keeps_their_values() {
+    let parts = valid();
+    let network = network(&parts).unwrap();
+    assert_eq!((network.num_nodes(), network.num_edges()), (3, 3));
+    assert_eq!(
+        (network.nodes_geometry(), network.edges_geometry()),
+        ("geometry", "geometry")
+    );
 
-    // the geometry is now GeoArrow, with the same name, CRS and coordinates
-    let nodes = strict.nodes();
-    let field = nodes.schema().field(nodes.geometry().unwrap());
-    assert!(matches!(
-        geometry::geoarrow_type(field),
-        Ok(GeoArrowType::Point(_))
-    ));
-    assert_eq!(geometry::crs(field), Some("EPSG:27700".into()));
-    assert_eq!(nodes.geometry_name(), Some("geometry"));
-    let edges = strict.edges();
-    assert!(matches!(
-        geometry::geoarrow_type(edges.schema().field(3)),
-        Ok(GeoArrowType::LineString(_))
-    ));
-    assert_eq!((nodes.num_rows(), edges.num_rows()), (3, 3));
+    // topology comes first, then the attributes, then the geometry
+    let (nodes, edges) = (network.nodes(true).unwrap(), network.edges(true).unwrap());
+    assert_eq!(names(&nodes), ["id", "name", "geometry"]);
+    assert_eq!(names(&edges), ["id", "from_id", "to_id", "road", "geometry"]);
     assert_eq!(edges.batches().len(), 2);
-    let second = edges.batches()[1]
-        .column(3)
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .unwrap();
-    assert_eq!(second.value_length(0), 2);
 
-    // written as WKB, every column is what was given
-    for (given, held) in [(loose.nodes(), strict.nodes()), (loose.edges(), strict.edges())] {
-        let written = held.with_wkb_geometry().unwrap();
-        assert_eq!(written.schema().fields().len(), given.schema().fields().len());
-        for (a, b) in given.batches().iter().zip(written.batches()) {
-            for (x, y) in a.columns().iter().zip(b.columns()) {
-                assert_eq!(x.to_data(), y.to_data());
-            }
-        }
-    }
+    // every value is what was given
+    assert_eq!(unsigned(&nodes, "id"), [7, u64::MAX, 9]);
+    assert_eq!(text(&nodes, "name"), ["node 0", "node 1", "node 2"]);
+    assert_eq!(unsigned(&edges, "id"), [0, 5, 1]);
+    assert_eq!(unsigned(&edges, "from_id"), [7, 9, u64::MAX]);
+    assert_eq!(unsigned(&edges, "to_id"), [u64::MAX, 9, 7]);
+    assert_eq!(text(&edges, "road"), ["road 0", "road 1", "road 2"]);
+    let given = |values: &[Option<Vec<u8>>]| -> Vec<Vec<u8>> { values.iter().flatten().cloned().collect() };
+    assert_eq!(shapes(&nodes), given(&parts.points));
+    assert_eq!(shapes(&edges), given(&parts.lines));
+
+    // the geometry is held as GeoArrow, with its name and CRS, and is a network again when given back
+    let held = network.edges(false).unwrap();
+    let field = held.schema().field(4);
+    assert_eq!(field.extension_type_name(), Some("geoarrow.linestring"));
+    assert!(field.metadata()["ARROW:extension:metadata"].contains("EPSG:27700"));
+    assert_strict(&network);
 }
 
 #[test]
-fn an_empty_network_with_the_right_columns_is_strict() {
+fn tables_with_no_rows_form_an_empty_network() {
     let mut parts = valid();
     for ids in [
         &mut parts.node_ids,
@@ -192,8 +132,13 @@ fn an_empty_network_with_the_right_columns_is_strict() {
     }
     parts.points.clear();
     parts.lines.clear();
-    let strict = network(&parts).to_strict().unwrap();
-    assert_eq!((strict.nodes().num_rows(), strict.edges().num_rows()), (0, 0));
+    let network = network(&parts).unwrap();
+    assert_eq!((network.num_nodes(), network.num_edges()), (0, 0));
+    assert_eq!(
+        names(&network.edges(false).unwrap()),
+        ["id", "from_id", "to_id", "road", "geometry"]
+    );
+    assert_strict(&network);
 }
 
 #[test]
@@ -218,7 +163,7 @@ fn each_broken_invariant_is_named() {
         ["edges: 1 row with a to_id that is not the id of a node (0)"]
     );
 
-    let found = problems(|parts| parts.points[1] = Some(wkb_point([2.0, 1.0 + f64::EPSILON])));
+    let found = problems(|parts| parts.points[1] = wkb_point([2.0, 1.0 + f64::EPSILON]));
     assert_eq!(
         found,
         [
@@ -227,10 +172,10 @@ fn each_broken_invariant_is_named() {
         ]
     );
 
-    let found = problems(|parts| parts.lines[0] = Some(wkb_line(&[0.0, 0.0, f64::INFINITY, 5.0, 2.0, 1.0])));
+    let found = problems(|parts| parts.lines[0] = wkb_line(&[0.0, 0.0, f64::INFINITY, 5.0, 2.0, 1.0]));
     assert_eq!(found, ["edges: 1 row with a coordinate that is not finite (0)"]);
 
-    let found = problems(|parts| parts.points[0] = Some(wkb_point([f64::NAN, 0.0])));
+    let found = problems(|parts| parts.points[0] = wkb_point([f64::NAN, 0.0]));
     assert_eq!(found, ["nodes: 1 row with a coordinate that is not finite (0)"]);
 
     let found = problems(|parts| parts.edge_crs = Some("EPSG:4326"));
@@ -246,16 +191,16 @@ fn each_broken_invariant_is_named() {
 }
 
 #[test]
-fn unusable_rows_are_counted_with_their_row_numbers() {
-    let found = problems(|parts| {
-        parts.node_ids[1] = None;
-        parts.points[2] = None;
-        parts.from[1] = None;
-        parts.lines[1] = Some(wkb_point([0.0, 0.0]));
-        parts.lines[2] = Some(wkb_line(&[2.0, 1.0]));
-    });
+fn unusable_rows_are_listed_with_their_row_numbers() {
+    let mut parts = valid();
+    parts.node_ids[1] = None;
+    parts.points[2] = None;
+    parts.from[1] = None;
+    parts.lines[1] = wkb_point([0.0, 0.0]);
+    parts.lines[2] = wkb_line(&[2.0, 1.0]);
+    let checked = network(&parts);
     assert_eq!(
-        found,
+        messages(&checked),
         [
             "nodes: 1 row with a null id (1)",
             "nodes: 1 row with a null geometry (2)",
@@ -266,35 +211,67 @@ fn unusable_rows_are_counted_with_their_row_numbers() {
             "edges: 1 row with a to_id that is not the id of a node (0)",
         ]
     );
+    assert_eq!(
+        checked.as_ref().unwrap_err().to_string().lines().next(),
+        Some("the network is not strict:")
+    );
+    // the table has the problems of each table together, in the order of their rows
+    let rows: Vec<(Option<String>, Option<u64>)> = problem_rows(&checked)
+        .into_iter()
+        .map(|(table, row, _)| (table, row))
+        .collect();
+    let (nodes, edges) = (Some("nodes".to_string()), Some("edges".to_string()));
+    assert_eq!(
+        rows,
+        [
+            (nodes.clone(), Some(1)),
+            (nodes, Some(2)),
+            (edges.clone(), Some(0)),
+            (edges.clone(), Some(1)),
+            (edges.clone(), Some(1)),
+            (edges.clone(), Some(2)),
+            (edges, Some(2)),
+        ]
+    );
 }
 
 #[test]
 fn missing_or_mistyped_columns_are_reported_for_the_table() {
     let parts = valid();
-    let strict_nodes = network(&parts).nodes().clone();
+    let (nodes, _) = tables(&parts);
     let signed = Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef;
-    let lines = Arc::new(BinaryArray::from_iter(parts.lines.clone())) as ArrayRef;
     let edges = table(
         vec![
             (Field::new("id", DataType::Int64, false), signed),
-            unsigned("from_id", &parts.from),
-            (Field::new("shape", DataType::Binary, true), lines),
+            unsigned_column("from_id", &parts.from),
+            // a binary column that is not marked as geometry
+            (
+                Field::new("shape", DataType::Binary, true),
+                binary(parts.lines.clone()),
+            ),
         ],
         8,
     );
-    let network = Network::new(strict_nodes, edges);
+    let checked = Network::from_tables(&nodes, &edges);
     assert_eq!(
-        network.problems(),
+        messages(&checked),
         [
             "edges: 'id' must be unsigned 64-bit integers, found Int64",
             "edges: no 'to_id' column",
             "edges: no geometry column",
         ]
     );
-
-    let empty = Network::new(Table::empty(), Table::empty());
     assert_eq!(
-        empty.problems(),
+        problem_rows(&checked)[0],
+        (
+            Some("edges".to_string()),
+            None,
+            "'id' must be unsigned 64-bit integers, found Int64".to_string()
+        )
+    );
+
+    assert_eq!(
+        messages(&Network::from_tables(&Table::empty(), &Table::empty())),
         [
             "nodes: no 'id' column",
             "nodes: no geometry column",
@@ -305,82 +282,73 @@ fn missing_or_mistyped_columns_are_reported_for_the_table() {
         ]
     );
 
-    // points given as the edges, and lines as the nodes
-    let swapped = Network::new(network.edges().clone(), network.nodes().clone());
-    assert!(swapped.to_strict().is_err());
-}
-
-#[test]
-fn a_network_can_replace_one_table() {
-    let strict = network(&valid()).to_strict().unwrap();
-    let replaced = strict.with_nodes(Table::empty());
-    assert!(!replaced.is_strict());
-    assert_eq!((replaced.nodes().num_rows(), replaced.edges().num_rows()), (0, 3));
-    assert_eq!(
-        replaced.problems(),
-        ["nodes: no 'id' column", "nodes: no geometry column"]
-    );
-    assert_eq!(strict.with_edges(Table::empty()).nodes().num_rows(), 3);
-}
-
-/// ISO WKB with Z: `code` is 1001 for a point and 1002 for a line.
-fn wkb_with_z(code: u32, numbers: &[f64]) -> Option<Vec<u8>> {
-    let mut bytes = vec![1];
-    bytes.extend(code.to_le_bytes());
-    if code % 1000 == 2 {
-        bytes.extend(((numbers.len() / 3) as u32).to_le_bytes());
-    }
-    bytes.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
-    Some(bytes)
+    // lines given as the nodes, and points as the edges
+    let (nodes, edges) = tables(&parts);
+    assert!(Network::from_tables(&edges, &nodes).is_err());
 }
 
 /// The valid network with a Z on every vertex. Nodes 7 and 9 are one above the other.
 fn valid_with_z() -> Parts {
     let mut parts = valid();
-    parts.points = vec![
-        wkb_with_z(1001, &[0.0, 0.0, 1.0]),
-        wkb_with_z(1001, &[2.0, 1.0, 3.0]),
-        wkb_with_z(1001, &[0.0, 0.0, 9.0]),
-    ];
+    parts.points = [[0.0, 0.0, 1.0], [2.0, 1.0, 3.0], [0.0, 0.0, 9.0]]
+        .map(|xyz| Some(wkb(1, 3, false, &xyz)))
+        .to_vec();
     parts.lines = vec![
-        wkb_with_z(1002, &[0.0, 0.0, 1.0, 1.0, 5.0, 2.0, 2.0, 1.0, 3.0]),
-        wkb_with_z(1002, &[0.0, 0.0, 9.0, 0.0, 0.0, 9.0]),
-        wkb_with_z(1002, &[2.0, 1.0, 3.0, 0.0, 0.0, 1.0]),
+        Some(wkb(2, 3, false, &[0.0, 0.0, 1.0, 1.0, 5.0, 2.0, 2.0, 1.0, 3.0])),
+        Some(wkb(2, 3, false, &[0.0, 0.0, 9.0, 0.0, 0.0, 9.0])),
+        Some(wkb(2, 3, false, &[2.0, 1.0, 3.0, 0.0, 0.0, 1.0])),
     ];
     parts
 }
 
 #[test]
 fn z_is_part_of_where_a_node_is() {
-    let strict = network(&valid_with_z()).to_strict().unwrap();
-    let field = strict.nodes().schema().field(strict.nodes().geometry().unwrap());
-    assert_eq!(geometry::strict_dimension(field), Some(Dimension::XYZ));
-    let written = strict.edges().with_wkb_geometry().unwrap();
-    let given = network(&valid_with_z());
-    assert_eq!(
-        given.edges().batches()[0].column(3).to_data(),
-        written.batches()[0].column(3).to_data()
-    );
+    let parts = valid_with_z();
+    let network = network(&parts).unwrap();
+    let given: Vec<Vec<u8>> = parts.lines.iter().flatten().cloned().collect();
+    assert_eq!(shapes(&network.edges(true).unwrap()), given);
+    assert_strict(&network);
 
     // a line that ends below its node does not end at it
-    let mut parts = valid_with_z();
-    parts.lines[2] = wkb_with_z(1002, &[2.0, 1.0, 3.0, 0.0, 0.0, 0.5]);
+    let found =
+        problems_with_z(|parts| parts.lines[2] = Some(wkb(2, 3, false, &[2.0, 1.0, 3.0, 0.0, 0.0, 0.5])));
     assert_eq!(
-        network(&parts).problems(),
+        found,
         ["edges: 1 row with a line that does not end at the point of its to_id node (2)"]
     );
 
     // nodes and edges both have Z, or neither
-    let mut parts = valid_with_z();
-    parts.points = valid().points;
+    let found = problems_with_z(|parts| parts.points = valid().points);
     assert_eq!(
-        network(&parts).problems(),
+        found,
         ["nodes have XY coordinates and edges have XYZ: both need Z, or neither"]
     );
-    let mut parts = valid_with_z();
-    parts.points[1] = Some(wkb_point([2.0, 1.0]));
+    let found = problems_with_z(|parts| parts.points[1] = wkb_point([2.0, 1.0]));
     assert_eq!(
-        network(&parts).problems(),
-        ["nodes: 1 row with XY coordinates where the first row has XYZ (1)"]
+        found[0],
+        "nodes: 1 row with XY coordinates where the first row has XYZ (1)"
     );
+
+    // measures on the edges are kept, and are not part of where a line meets its nodes
+    let mut parts = valid_with_z();
+    parts.lines = vec![
+        Some(wkb(
+            2,
+            4,
+            false,
+            &[0.0, 0.0, 1.0, 0.0, 1.0, 5.0, 2.0, 7.5, 2.0, 1.0, 3.0, 9.0],
+        )),
+        Some(wkb(2, 4, false, &[0.0, 0.0, 9.0, 4.0, 0.0, 0.0, 9.0, 4.0])),
+        Some(wkb(2, 4, false, &[2.0, 1.0, 3.0, 0.0, 0.0, 0.0, 1.0, 2.0])),
+    ];
+    let network = self::network(&parts).unwrap();
+    let given: Vec<Vec<u8>> = parts.lines.iter().flatten().cloned().collect();
+    assert_eq!(shapes(&network.edges(true).unwrap()), given);
+    assert_strict(&network);
+}
+
+fn problems_with_z(change: impl FnOnce(&mut Parts)) -> Vec<String> {
+    let mut parts = valid_with_z();
+    change(&mut parts);
+    messages(&network(&parts))
 }

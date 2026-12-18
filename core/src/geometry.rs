@@ -1,16 +1,15 @@
-//! Read and write the geometry column of a table.
+//! The geometry of a network: points for nodes and lines for edges.
 //!
-//! A loose network stores a geometry column as it is given. A strict network
-//! holds points and lines as GeoArrow with interleaved coordinates. This
-//! module finds the geometry column, reads points and lines from well-known
-//! binary (WKB) or GeoArrow, builds the GeoArrow arrays of a strict network,
-//! and writes those arrays as WKB.
+//! A network holds its geometry as `geoarrow-array` point and line arrays
+//! with interleaved coordinates. This module reads a geometry column into
+//! those arrays, reporting each row that cannot be used, and writes them as
+//! well-known binary (WKB).
 //!
-//! The `geoarrow-schema` crate says what a field holds, and gives the types
-//! and fields of a strict network. The `wkb` crate reads and writes WKB. What
-//! is left here is the reading of rows one by one, so that every row that
-//! cannot be a point or a line is reported, and the reading of GeoArrow
-//! arrays.
+//! Reading has two steps. A WKB column is first decoded into arrays, which
+//! finds the rows that are malformed, of another geometry type, or of other
+//! dimensions than the first row. Then one check runs on the arrays, whatever
+//! the column was encoded as: it finds rows that are null or empty, lines of
+//! one vertex, and coordinates that are not finite.
 //!
 //! Coordinates are XY, and may also have Z, M or both. Z is part of where a
 //! vertex is. M is a measure carried with the vertex, and is never part of
@@ -18,46 +17,29 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeListArray, Float64Array, LargeBinaryArray,
-    LargeListArray, ListArray, StructArray,
-};
-use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::array::{Array, ArrayRef, BinaryArray, BinaryViewArray, LargeBinaryArray};
+use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::datatypes::{Field, Schema};
 use geo_traits::{GeometryTrait, GeometryType};
-use geoarrow_array::array::{LineStringArray, PointArray};
-use geoarrow_array::GeoArrowArrayAccessor;
-use geoarrow_schema::{CoordType, LineStringType, Metadata, PointType, WkbType};
-pub use geoarrow_schema::{Dimension, GeoArrowType};
+use geoarrow_array::array::{CoordBuffer, InterleavedCoordBuffer, LineStringArray, PointArray};
+use geoarrow_array::{GeoArrowArray, GeoArrowArrayAccessor};
+use geoarrow_schema::{CoordType, LineStringType, PointType, WkbType};
+pub use geoarrow_schema::{Dimension, GeoArrowType, Metadata};
 use wkb::writer::{write_line_string, write_point, WriteOptions};
 use wkb::Endianness;
 
-/// The position of the geometry column of a table.
-///
-/// With `name`, it is the column of that name. Otherwise it is the first
-/// column with a GeoArrow extension name, or else a column named `geometry`.
-pub fn find(schema: &Schema, name: Option<&str>) -> Result<Option<usize>, String> {
-    if let Some(name) = name {
-        return match schema.index_of(name) {
-            Ok(index) => Ok(Some(index)),
-            Err(_) => Err(format!("no geometry column named '{name}'")),
-        };
-    }
-    let extension = schema.fields().iter().position(|field| {
+/// The position of the geometry column of a table: the first column with a
+/// GeoArrow extension name.
+pub fn column(schema: &Schema) -> Option<usize> {
+    schema.fields().iter().position(|field| {
         field
             .extension_type_name()
             .is_some_and(|name| name.starts_with("geoarrow."))
-    });
-    Ok(extension.or_else(|| schema.index_of("geometry").ok()))
+    })
 }
 
 /// What a geometry field holds: its encoding, its coordinate reference
 /// system and, for an encoding other than WKB, its dimensions.
-///
-/// A field with a GeoArrow extension name holds what the name says. A field
-/// without one is taken as geometry only where `geoarrow-schema` can tell
-/// what it holds from its type: binary as WKB, and a fixed size list or a
-/// struct of numbers as points. A list is not taken as lines.
 pub fn geoarrow_type(field: &Field) -> Result<GeoArrowType, String> {
     GeoArrowType::from_arrow_field(field).map_err(|error| match field.extension_type_name() {
         Some(name) if name.starts_with("geoarrow.") => {
@@ -74,11 +56,6 @@ pub fn geoarrow_type(field: &Field) -> Result<GeoArrowType, String> {
 fn extension_name(kind: &GeoArrowType) -> String {
     let field = kind.to_field("", true);
     field.extension_type_name().unwrap_or("geoarrow").to_string()
-}
-
-/// The coordinate reference system recorded on a geometry field, if any.
-pub fn crs(field: &Field) -> Option<serde_json::Value> {
-    geoarrow_type(field).ok()?.metadata().crs().crs_value().cloned()
 }
 
 /// Whether vertices of these dimensions have Z.
@@ -101,7 +78,17 @@ pub fn place(dimension: Dimension) -> Dimension {
     }
 }
 
-/// Why a row cannot be a point or a line of a strict network.
+/// A place as a key for a map: X and Y, and Z if there is one. Negative zero
+/// equals zero, so the two have one key.
+pub type Place = [u64; 3];
+
+/// The key of the place given by its numbers, which are X, Y and perhaps Z.
+pub fn place_key(at: &[f64]) -> Place {
+    let bits = |number: f64| (number + 0.0).to_bits();
+    [bits(at[0]), bits(at[1]), at.get(2).map_or(0, |&z| bits(z))]
+}
+
+/// Why a row cannot be a point or a line of a network.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Flaw {
     Null,
@@ -137,49 +124,111 @@ impl Flaw {
     }
 }
 
-/// The points of one batch of a column. `coords` holds `size` numbers for
-/// each row. A row that is not `ok` was reported as a flaw and its
-/// coordinates mean nothing.
-pub struct Points {
-    pub coords: ScalarBuffer<f64>,
-    pub size: usize,
-    pub ok: Vec<bool>,
-}
-
-impl Points {
-    /// The numbers of point `i`.
-    pub fn point(&self, i: usize) -> &[f64] {
-        &self.coords[self.size * i..self.size * (i + 1)]
-    }
-}
-
-/// The lines of one batch of a column. Line `i` has the vertices from
-/// `offsets[i]` up to `offsets[i + 1]`, and `coords` holds `size` numbers
-/// for each vertex. A row that is not `ok` was reported as a flaw.
-pub struct Lines {
-    pub coords: ScalarBuffer<f64>,
-    pub offsets: Vec<i32>,
-    pub size: usize,
-    pub ok: Vec<bool>,
-}
-
-impl Lines {
-    /// The numbers of line `i`, vertex after vertex.
-    pub fn line(&self, i: usize) -> &[f64] {
-        &self.coords[self.size * self.offsets[i] as usize..self.size * self.offsets[i + 1] as usize]
-    }
-}
-
-/// A geometry column as it was read, batch by batch.
-pub struct Column<T> {
-    pub batches: Vec<T>,
-    /// The dimensions of the rows, or `None` if the column is WKB and no row
-    /// could be read.
+/// A geometry column as it was read: an array for each batch.
+pub struct Column<A> {
+    pub batches: Vec<A>,
+    /// For each batch, whether each row can be used. A row that cannot was reported as a flaw.
+    pub ok: Vec<Vec<bool>>,
+    /// The dimensions of the rows, or `None` if the column is WKB and no row could be decoded.
     pub dimension: Option<Dimension>,
+    /// The coordinate reference system of the column.
+    pub metadata: Arc<Metadata>,
 }
 
 // ---------------------------------------------------------------------------
-// WKB
+// Access to the arrays of a network
+
+/// The numbers of interleaved coordinates.
+pub fn numbers(coords: &CoordBuffer) -> &[f64] {
+    match coords {
+        CoordBuffer::Interleaved(coords) => coords.coords(),
+        CoordBuffer::Separated(_) => unreachable!("the coordinates of a network are interleaved"),
+    }
+}
+
+/// The numbers of point `row`.
+pub fn point(points: &PointArray, row: usize) -> &[f64] {
+    let size = points.coords().dim().size();
+    &numbers(points.coords())[size * row..size * (row + 1)]
+}
+
+/// The lines of one batch, for reading their vertices.
+pub struct Lines<'a> {
+    numbers: &'a [f64],
+    offsets: &'a [i32],
+    /// How many numbers each vertex has.
+    pub size: usize,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(lines: &'a LineStringArray) -> Self {
+        Self {
+            numbers: numbers(lines.coords()),
+            offsets: lines.geom_offsets(),
+            size: lines.coords().dim().size(),
+        }
+    }
+
+    /// How many vertices line `row` has.
+    pub fn vertices(&self, row: usize) -> usize {
+        (self.offsets[row + 1] - self.offsets[row]) as usize
+    }
+
+    /// The numbers of line `row`, vertex after vertex.
+    pub fn line(&self, row: usize) -> &'a [f64] {
+        &self.numbers[self.size * self.offsets[row] as usize..self.size * self.offsets[row + 1] as usize]
+    }
+
+    /// The numbers of vertex `vertex` of line `row`.
+    pub fn vertex(&self, row: usize, vertex: usize) -> &'a [f64] {
+        &self.line(row)[self.size * vertex..self.size * (vertex + 1)]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Building arrays
+
+fn coord_buffer(coords: Vec<f64>, dimension: Dimension) -> CoordBuffer {
+    CoordBuffer::Interleaved(InterleavedCoordBuffer::new(coords.into(), dimension))
+}
+
+/// A point array from interleaved coordinates.
+pub fn point_array(coords: Vec<f64>, dimension: Dimension, metadata: Arc<Metadata>) -> PointArray {
+    PointArray::new(coord_buffer(coords, dimension), None, metadata)
+}
+
+/// A line array from interleaved coordinates and the offsets of each line.
+pub fn line_array(
+    coords: Vec<f64>,
+    offsets: Vec<i32>,
+    dimension: Dimension,
+    metadata: Arc<Metadata>,
+) -> LineStringArray {
+    let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+    LineStringArray::new(coord_buffer(coords, dimension), offsets, None, metadata)
+}
+
+/// The field of a point column of a network.
+pub fn point_field(name: &str, dimension: Dimension, metadata: Arc<Metadata>) -> Field {
+    PointType::new(dimension, metadata)
+        .with_coord_type(CoordType::Interleaved)
+        .to_field(name, false)
+}
+
+/// The field of a line column of a network.
+pub fn line_field(name: &str, dimension: Dimension, metadata: Arc<Metadata>) -> Field {
+    LineStringType::new(dimension, metadata)
+        .with_coord_type(CoordType::Interleaved)
+        .to_field(name, false)
+}
+
+/// The field of a WKB column.
+pub fn wkb_field(name: &str, metadata: Arc<Metadata>) -> Field {
+    GeoArrowType::Wkb(WkbType::new(metadata)).to_field(name, false)
+}
+
+// ---------------------------------------------------------------------------
+// Decoding WKB
 
 /// The numbers of a WKB point or line, as the bytes they were given in.
 struct Numbers<'a> {
@@ -198,12 +247,6 @@ impl Numbers<'_> {
                 Endianness::BigEndian => f64::from_be_bytes(bytes),
             }
         })
-    }
-
-    /// Whether these are the numbers of an empty point: X and Y are both
-    /// not a number.
-    fn is_empty_point(&self) -> bool {
-        self.iter().take(2).all(f64::is_nan)
     }
 }
 
@@ -266,455 +309,380 @@ fn each_binary(array: &dyn Array, mut each: impl FnMut(Option<&[u8]>)) -> Result
     Ok(())
 }
 
-/// Check the dimensions of a row against those of the first row, which this
-/// row sets if it is the first.
-fn same_dimensions(first: &mut Option<Dimension>, found: Dimension) -> Result<(), Flaw> {
-    match *first.get_or_insert(found) {
-        first if first == found => Ok(()),
-        first => Err(Flaw::Mixed { found, first }),
-    }
+/// What decoding made of a row.
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    /// The row was null.
+    Null,
+    Decoded,
+    /// The row could not be decoded, and was reported.
+    Reported,
 }
 
-// ---------------------------------------------------------------------------
-// GeoArrow
-
-/// The values of an array of numbers. A null is read as not a number, so
-/// that its row is reported as not finite.
-fn floats(array: &ArrayRef) -> Option<ScalarBuffer<f64>> {
-    let values = array.as_any().downcast_ref::<Float64Array>()?;
-    Some(match values.nulls() {
-        None => values.values().clone(),
-        Some(_) => values.iter().map(|value| value.unwrap_or(f64::NAN)).collect(),
-    })
+/// One batch of a WKB column, decoded. `coords` holds the numbers of the
+/// decoded rows only, one after another. For lines, `ends` holds the number
+/// of vertices up to the end of each row.
+struct Decoded {
+    coords: Vec<f64>,
+    ends: Vec<i32>,
+    rows: Vec<Row>,
 }
 
-/// Interleaved coordinates from an array of GeoArrow coordinates. The array
-/// is checked against the layout and dimensions that its field gives.
-fn interleaved(
+/// Decode one batch of a WKB column. `want_line` says whether lines or
+/// points are wanted. Each row that cannot be decoded is passed to `flaw`.
+/// `first` is the dimensions of the first row decoded so far in the column,
+/// which every row must have.
+fn decode(
     array: &dyn Array,
-    coord_type: CoordType,
-    dimension: Dimension,
-) -> Result<ScalarBuffer<f64>, String> {
-    let unsupported = || {
-        format!(
-            "geometry column has coordinates of type {}, which are not {dimension} numbers",
-            array.data_type()
-        )
+    want_line: bool,
+    first: &mut Option<Dimension>,
+    mut flaw: impl FnMut(usize, Flaw),
+) -> Result<Decoded, String> {
+    let mut decoded = Decoded {
+        coords: Vec::new(),
+        ends: Vec::with_capacity(array.len()),
+        rows: Vec::with_capacity(array.len()),
     };
-    let size = dimension.size();
-    match coord_type {
-        CoordType::Interleaved => {
-            let list = array.as_any().downcast_ref::<FixedSizeListArray>();
-            let list = list
-                .filter(|list| list.value_length() as usize == size)
-                .ok_or_else(unsupported)?;
-            let values = floats(list.values()).ok_or_else(unsupported)?;
-            Ok(values.slice(list.value_offset_at(0), size * list.len()))
-        }
-        CoordType::Separated => {
-            let parts = array.as_any().downcast_ref::<StructArray>();
-            let parts = parts.ok_or_else(unsupported)?;
-            let names = [
-                Some("x"),
-                Some("y"),
-                has_z(dimension).then_some("z"),
-                has_m(dimension).then_some("m"),
-            ];
-            let mut columns = Vec::with_capacity(size);
-            for name in names.into_iter().flatten() {
-                let column = parts.column_by_name(name).and_then(floats);
-                columns.push(column.ok_or_else(unsupported)?);
+    let mut vertices = 0usize;
+    each_binary(array, |value| {
+        let found = match value.map(parse) {
+            None => Ok(None),
+            Some(Err(found)) => Err(found),
+            Some(Ok(Parsed::Point(_))) if want_line => Err(Flaw::Type("point")),
+            Some(Ok(Parsed::Line(_))) if !want_line => Err(Flaw::Type("line")),
+            Some(Ok(Parsed::Point(numbers) | Parsed::Line(numbers))) => {
+                // a line of no vertices is empty whatever its dimensions, and is left for the check to report
+                let empty = numbers.bytes.is_empty();
+                match *first.get_or_insert(numbers.dimension) {
+                    first if first == numbers.dimension || empty => Ok(Some(numbers)),
+                    first => Err(Flaw::Mixed {
+                        found: numbers.dimension,
+                        first,
+                    }),
+                }
             }
-            let mut coords = Vec::with_capacity(size * parts.len());
-            for row in 0..parts.len() {
-                coords.extend(columns.iter().map(|column| column[row]));
+        };
+        decoded.rows.push(match found {
+            Ok(None) => Row::Null,
+            Ok(Some(numbers)) => {
+                decoded.coords.extend(numbers.iter());
+                vertices += numbers.bytes.len() / (8 * numbers.dimension.size());
+                Row::Decoded
             }
-            Ok(coords.into())
-        }
+            Err(found) => {
+                flaw(decoded.rows.len(), found);
+                Row::Reported
+            }
+        });
+        decoded.ends.push(i32::try_from(vertices).unwrap_or(i32::MAX));
+    })?;
+    if i32::try_from(vertices).is_err() {
+        return Err("geometry column has more than 2^31 vertices in one batch".to_string());
     }
+    Ok(decoded)
 }
 
-/// The offsets of a list column, starting from zero, and its values.
-fn list_parts(array: &dyn Array) -> Result<(Vec<i32>, ArrayRef), String> {
-    let any = array.as_any();
-    if let Some(list) = any.downcast_ref::<ListArray>() {
-        let offsets = list.value_offsets();
-        let (first, last) = (offsets[0], offsets[offsets.len() - 1]);
-        let values = list.values().slice(first as usize, (last - first) as usize);
-        return Ok((offsets.iter().map(|&o| o - first).collect(), values));
+impl Decoded {
+    /// The rows that were null or could not be decoded are null in the array.
+    fn nulls(&self) -> Option<NullBuffer> {
+        let valid: Vec<bool> = self.rows.iter().map(|row| *row == Row::Decoded).collect();
+        valid.contains(&false).then(|| NullBuffer::from(valid))
     }
-    if let Some(list) = any.downcast_ref::<LargeListArray>() {
-        let offsets = list.value_offsets();
-        let (first, last) = (offsets[0], offsets[offsets.len() - 1]);
-        if last - first > i32::MAX as i64 {
-            return Err("geometry column has more than 2^31 vertices in one batch".to_string());
+
+    /// The rows that were reported, which the check must not report again.
+    fn reported(&self) -> Vec<bool> {
+        self.rows.iter().map(|row| *row == Row::Reported).collect()
+    }
+
+    fn into_points(self, dimension: Dimension, metadata: Arc<Metadata>) -> (PointArray, Vec<bool>) {
+        let (nulls, reported, size) = (self.nulls(), self.reported(), dimension.size());
+        // a point array has numbers for every row: a row that was not decoded gets zeros
+        let mut decoded = self.coords.chunks_exact(size);
+        let mut coords = Vec::with_capacity(size * self.rows.len());
+        for row in &self.rows {
+            match (*row == Row::Decoded).then(|| decoded.next()).flatten() {
+                Some(point) => coords.extend_from_slice(point),
+                None => coords.extend(std::iter::repeat_n(0.0, size)),
+            }
         }
-        let values = list.values().slice(first as usize, (last - first) as usize);
-        return Ok((offsets.iter().map(|&o| (o - first) as i32).collect(), values));
+        let points = PointArray::new(coord_buffer(coords, dimension), nulls, metadata);
+        (points, reported)
     }
-    Err(format!(
-        "geometry column has type {}, which is not a list of coordinates",
-        array.data_type()
-    ))
+
+    fn into_lines(self, dimension: Dimension, metadata: Arc<Metadata>) -> (LineStringArray, Vec<bool>) {
+        let (nulls, reported) = (self.nulls(), self.reported());
+        let mut offsets = Vec::with_capacity(self.ends.len() + 1);
+        offsets.push(0);
+        offsets.extend(self.ends);
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+        let lines = LineStringArray::new(coord_buffer(self.coords, dimension), offsets, nulls, metadata);
+        (lines, reported)
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Reading
+// Reading a column
 
-/// Whether a column of this type holds WKB.
 fn is_wkb(kind: &GeoArrowType) -> bool {
-    use GeoArrowType::{LargeWkb, Wkb, WkbView};
-    matches!(kind, Wkb(_) | LargeWkb(_) | WkbView(_))
-}
-
-/// The error for a column whose encoding cannot hold `want`, which is "points" or "lines".
-fn other_encoding(kind: &GeoArrowType, want: &str) -> String {
-    let name = extension_name(kind);
-    format!("geometry column is encoded as {name} where {want} are needed")
+    matches!(
+        kind,
+        GeoArrowType::Wkb(_) | GeoArrowType::LargeWkb(_) | GeoArrowType::WkbView(_)
+    )
 }
 
 fn finite(numbers: &[f64]) -> bool {
     numbers.iter().all(|number| number.is_finite())
 }
 
-/// Read one batch of a column as points: GeoArrow points if `kind` says so,
-/// and otherwise WKB. `first` is the dimensions of the first row of the
-/// column, once a row has been read.
-fn points_of(
-    array: &dyn Array,
-    kind: &GeoArrowType,
-    first: &mut Option<Dimension>,
-    mut flaw: impl FnMut(usize, Flaw),
-) -> Result<Points, String> {
-    let mut ok = Vec::with_capacity(array.len());
-    let coords = if let GeoArrowType::Point(point) = kind {
-        let coords = interleaved(array, point.coord_type(), point.dimension())?;
-        let size = point.dimension().size();
-        for row in 0..array.len() {
-            let found = if array.is_null(row) {
+/// Check the points of one batch. Returns whether each row can be used.
+fn check_points(points: &PointArray, reported: &[bool], mut flaw: impl FnMut(usize, Flaw)) -> Vec<bool> {
+    (0..points.len())
+        .map(|row| {
+            if reported.get(row).copied().unwrap_or(false) {
+                return false;
+            }
+            let numbers = point(points, row);
+            let found = if points.is_null(row) {
                 Some(Flaw::Null)
-            } else if coords[size * row].is_nan() && coords[size * row + 1].is_nan() {
+            } else if numbers[0].is_nan() && numbers[1].is_nan() {
+                // an empty point is written with X and Y that are not numbers
                 Some(Flaw::Empty)
+            } else if !finite(numbers) {
+                Some(Flaw::NotFinite)
             } else {
                 None
             };
             if let Some(found) = found {
                 flaw(row, found);
             }
-            ok.push(found.is_none());
-        }
-        coords
-    } else {
-        let mut read = Vec::new();
-        each_binary(array, |value| {
-            let found = match value.map(parse) {
-                None => Err(Flaw::Null),
-                Some(Ok(Parsed::Point(numbers))) if numbers.is_empty_point() => Err(Flaw::Empty),
-                Some(Ok(Parsed::Point(numbers))) => {
-                    same_dimensions(first, numbers.dimension).map(|()| read.extend(numbers.iter()))
-                }
-                Some(Ok(Parsed::Line(_))) => Err(Flaw::Type("line")),
-                Some(Err(found)) => Err(found),
-            };
-            if let Err(found) = found {
-                flaw(ok.len(), found);
-            }
-            ok.push(found.is_ok());
-        })?;
-        // only the points were read: keep a place for every row
-        let size = first.map_or(2, |first| first.size());
-        if read.len() != size * ok.len() {
-            let mut points = read.chunks_exact(size);
-            let mut every_row = Vec::with_capacity(size * ok.len());
-            for &ok in &ok {
-                match ok.then(|| points.next()).flatten() {
-                    Some(point) => every_row.extend_from_slice(point),
-                    None => every_row.extend(std::iter::repeat_n(f64::NAN, size)),
-                }
-            }
-            read = every_row;
-        }
-        ScalarBuffer::from(read)
-    };
-    let size = first.map_or(2, |first| first.size());
-    let mut points = Points { coords, size, ok };
-    for row in 0..points.ok.len() {
-        if points.ok[row] && !finite(points.point(row)) {
-            flaw(row, Flaw::NotFinite);
-            points.ok[row] = false;
-        }
-    }
-    Ok(points)
+            found.is_none()
+        })
+        .collect()
 }
 
-/// Read one batch of a column as lines: GeoArrow lines if `kind` says so,
-/// and otherwise WKB. `first` is the dimensions of the first row of the
-/// column, once a row has been read.
-fn lines_of(
-    array: &dyn Array,
-    kind: &GeoArrowType,
-    first: &mut Option<Dimension>,
-    mut flaw: impl FnMut(usize, Flaw),
-) -> Result<Lines, String> {
-    let mut ok = Vec::with_capacity(array.len());
-    let (coords, offsets) = if let GeoArrowType::LineString(line) = kind {
-        let (offsets, vertices) = list_parts(array)?;
-        if vertices.null_count() > 0 {
-            return Err("geometry column has lines with null vertices".to_string());
-        }
-        let coords = interleaved(vertices.as_ref(), line.coord_type(), line.dimension())?;
-        for row in 0..array.len() {
-            let found = if array.is_null(row) {
+/// Check the lines of one batch. Returns whether each row can be used.
+fn check_lines(lines: &LineStringArray, reported: &[bool], mut flaw: impl FnMut(usize, Flaw)) -> Vec<bool> {
+    let view = Lines::new(lines);
+    (0..lines.len())
+        .map(|row| {
+            if reported.get(row).copied().unwrap_or(false) {
+                return false;
+            }
+            let found = if lines.is_null(row) {
                 Some(Flaw::Null)
             } else {
-                match offsets[row + 1] - offsets[row] {
+                match view.vertices(row) {
                     0 => Some(Flaw::Empty),
                     1 => Some(Flaw::OneVertex),
+                    _ if !finite(view.line(row)) => Some(Flaw::NotFinite),
                     _ => None,
                 }
             };
             if let Some(found) = found {
                 flaw(row, found);
             }
-            ok.push(found.is_none());
-        }
-        (coords, offsets)
-    } else {
-        let mut read = Vec::new();
-        let mut offsets = vec![0];
-        let mut vertices = 0usize;
-        each_binary(array, |value| {
-            let found = match value.map(parse) {
-                None => Some(Flaw::Null),
-                Some(Ok(Parsed::Line(numbers))) if numbers.bytes.is_empty() => Some(Flaw::Empty),
-                Some(Ok(Parsed::Line(numbers))) => match same_dimensions(first, numbers.dimension) {
-                    Err(found) => Some(found),
-                    Ok(()) => {
-                        let before = read.len();
-                        read.extend(numbers.iter());
-                        let count = (read.len() - before) / numbers.dimension.size();
-                        vertices += count;
-                        (count == 1).then_some(Flaw::OneVertex)
-                    }
-                },
-                Some(Ok(Parsed::Point(_))) => Some(Flaw::Type("point")),
-                Some(Err(found)) => Some(found),
-            };
-            offsets.push(i32::try_from(vertices).unwrap_or(i32::MAX));
-            if let Some(found) = found {
-                flaw(ok.len(), found);
-            }
-            ok.push(found.is_none());
-        })?;
-        if i32::try_from(vertices).is_err() {
-            return Err("geometry column has more than 2^31 vertices in one batch".to_string());
-        }
-        (ScalarBuffer::from(read), offsets)
-    };
-    let size = first.map_or(2, |first| first.size());
-    let mut lines = Lines {
-        coords,
-        offsets,
-        size,
-        ok,
-    };
-    for row in 0..lines.ok.len() {
-        if lines.ok[row] && !finite(lines.line(row)) {
-            flaw(row, Flaw::NotFinite);
-            lines.ok[row] = false;
-        }
-    }
-    Ok(lines)
+            found.is_none()
+        })
+        .collect()
 }
 
-/// Read a column as points, from its field and its array in each batch.
+/// Read a geometry column as points, one array for each batch.
 ///
-/// Each row that is not a point of finite coordinates with the dimensions of
-/// the first row is passed to `flaw`, with its row number in the column. An
-/// error means the column as a whole cannot be read. A GeoArrow encoding
-/// fixes the dimensions of every row. The rows of WKB each state their own.
+/// Each row that is not a point of finite coordinates is passed to `flaw`
+/// with its number, counted through the whole column. An error means the
+/// column as a whole cannot be read.
 pub fn read_points<'a>(
     field: &Field,
     arrays: impl IntoIterator<Item = &'a ArrayRef>,
-    mut flaw: impl FnMut(usize, Flaw),
-) -> Result<Column<Points>, String> {
+    mut flaw: impl FnMut(u64, Flaw),
+) -> Result<Column<PointArray>, String> {
     let kind = geoarrow_type(field)?;
-    if !(is_wkb(&kind) || matches!(kind, GeoArrowType::Point(_))) {
-        return Err(other_encoding(&kind, "points"));
+    let metadata = kind.metadata().clone();
+    let mut read: Vec<(PointArray, Vec<bool>)> = Vec::new();
+    let mut dimension = None;
+    if is_wkb(&kind) {
+        let mut decoded = Vec::new();
+        let mut base = 0u64;
+        for array in arrays {
+            let batch = decode(array.as_ref(), false, &mut dimension, |row, found| {
+                flaw(base + row as u64, found)
+            })?;
+            base += batch.rows.len() as u64;
+            decoded.push(batch);
+        }
+        // the dimensions of the column are known only once every batch is decoded
+        let known = dimension.unwrap_or(Dimension::XY);
+        read.extend(
+            decoded
+                .into_iter()
+                .map(|batch| batch.into_points(known, metadata.clone())),
+        );
+    } else if let GeoArrowType::Point(point_type) = &kind {
+        dimension = Some(point_type.dimension());
+        for array in arrays {
+            let points = PointArray::try_from((array.as_ref(), point_type.clone()))
+                .map_err(|error| format!("geometry column is not valid geoarrow.point: {error}"))?;
+            read.push((points.into_coord_type(CoordType::Interleaved), Vec::new()));
+        }
+    } else {
+        let name = extension_name(&kind);
+        return Err(format!(
+            "geometry column is encoded as {name} where points are needed"
+        ));
     }
-    let (mut batches, mut dimension, mut base) = (Vec::new(), kind.dimension(), 0);
-    for array in arrays {
-        let report = |row, found| flaw(base + row, found);
-        batches.push(points_of(array.as_ref(), &kind, &mut dimension, report)?);
-        base += array.len();
+    let mut column = Column {
+        batches: Vec::with_capacity(read.len()),
+        ok: Vec::with_capacity(read.len()),
+        dimension,
+        metadata,
+    };
+    let mut base = 0u64;
+    for (points, reported) in read {
+        column.ok.push(check_points(&points, &reported, |row, found| {
+            flaw(base + row as u64, found)
+        }));
+        base += points.len() as u64;
+        column.batches.push(points);
     }
-    Ok(Column { batches, dimension })
+    Ok(column)
 }
 
-/// Read a column as lines, from its field and its array in each batch.
+/// Read a geometry column as lines, one array for each batch.
 ///
-/// Each row that is not a line of at least two vertices and finite
-/// coordinates with the dimensions of the first row is passed to `flaw`,
-/// with its row number in the column. An error means the column as a whole
-/// cannot be read.
+/// Each row that is not a line of at least two vertices with finite
+/// coordinates is passed to `flaw` with its number, counted through the
+/// whole column. An error means the column as a whole cannot be read.
 pub fn read_lines<'a>(
     field: &Field,
     arrays: impl IntoIterator<Item = &'a ArrayRef>,
-    mut flaw: impl FnMut(usize, Flaw),
-) -> Result<Column<Lines>, String> {
+    mut flaw: impl FnMut(u64, Flaw),
+) -> Result<Column<LineStringArray>, String> {
     let kind = geoarrow_type(field)?;
-    if !(is_wkb(&kind) || matches!(kind, GeoArrowType::LineString(_))) {
-        return Err(other_encoding(&kind, "lines"));
+    let metadata = kind.metadata().clone();
+    let mut read: Vec<(LineStringArray, Vec<bool>)> = Vec::new();
+    let mut dimension = None;
+    if is_wkb(&kind) {
+        let mut decoded = Vec::new();
+        let mut base = 0u64;
+        for array in arrays {
+            let batch = decode(array.as_ref(), true, &mut dimension, |row, found| {
+                flaw(base + row as u64, found)
+            })?;
+            base += batch.rows.len() as u64;
+            decoded.push(batch);
+        }
+        let known = dimension.unwrap_or(Dimension::XY);
+        read.extend(
+            decoded
+                .into_iter()
+                .map(|batch| batch.into_lines(known, metadata.clone())),
+        );
+    } else if let GeoArrowType::LineString(line_type) = &kind {
+        dimension = Some(line_type.dimension());
+        for array in arrays {
+            let lines = LineStringArray::try_from((array.as_ref(), line_type.clone()))
+                .map_err(|error| format!("geometry column is not valid geoarrow.linestring: {error}"))?;
+            read.push((lines.into_coord_type(CoordType::Interleaved), Vec::new()));
+        }
+    } else {
+        let name = extension_name(&kind);
+        return Err(format!(
+            "geometry column is encoded as {name} where lines are needed"
+        ));
     }
-    let (mut batches, mut dimension, mut base) = (Vec::new(), kind.dimension(), 0);
-    for array in arrays {
-        let report = |row, found| flaw(base + row, found);
-        batches.push(lines_of(array.as_ref(), &kind, &mut dimension, report)?);
-        base += array.len();
+    let mut column = Column {
+        batches: Vec::with_capacity(read.len()),
+        ok: Vec::with_capacity(read.len()),
+        dimension,
+        metadata,
+    };
+    let mut base = 0u64;
+    for (lines, reported) in read {
+        column.ok.push(check_lines(&lines, &reported, |row, found| {
+            flaw(base + row as u64, found)
+        }));
+        base += lines.len() as u64;
+        column.batches.push(lines);
     }
-    Ok(Column { batches, dimension })
+    Ok(column)
 }
 
 // ---------------------------------------------------------------------------
-// The geometry of a strict network
+// Writing WKB
 
-/// The GeoArrow metadata of a field, which holds its coordinate reference system.
-fn metadata(source: &Field) -> Arc<Metadata> {
-    geoarrow_type(source).map_or_else(|_| Arc::default(), |kind| kind.metadata().clone())
+/// Collects the rows of a WKB column as they are written.
+struct WkbRows {
+    bytes: Vec<u8>,
+    ends: Vec<i32>,
 }
 
-fn point_type(dimension: Dimension, metadata: Arc<Metadata>) -> PointType {
-    PointType::new(dimension, metadata).with_coord_type(CoordType::Interleaved)
-}
-
-fn line_type(dimension: Dimension, metadata: Arc<Metadata>) -> LineStringType {
-    LineStringType::new(dimension, metadata).with_coord_type(CoordType::Interleaved)
-}
-
-fn coordinates(coords: ScalarBuffer<f64>, dimension: Dimension) -> FixedSizeListArray {
-    let DataType::FixedSizeList(field, size) = point_type(dimension, Arc::default()).data_type() else {
-        unreachable!("interleaved coordinates are a fixed size list");
-    };
-    FixedSizeListArray::new(field, size, Arc::new(Float64Array::new(coords, None)), None)
-}
-
-/// A GeoArrow point array from interleaved coordinates.
-pub fn point_array(coords: impl Into<ScalarBuffer<f64>>, dimension: Dimension) -> ArrayRef {
-    Arc::new(coordinates(coords.into(), dimension))
-}
-
-/// A GeoArrow line array from interleaved coordinates and the offsets of each line.
-pub fn line_array(coords: impl Into<ScalarBuffer<f64>>, offsets: Vec<i32>, dimension: Dimension) -> ArrayRef {
-    let DataType::List(field) = line_type(dimension, Arc::default()).data_type() else {
-        unreachable!("lines are a list");
-    };
-    let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
-    let vertices = Arc::new(coordinates(coords.into(), dimension));
-    Arc::new(ListArray::new(field, offsets, vertices, None))
-}
-
-/// A field with the name of `source` that holds `kind`. It keeps the
-/// metadata of `source` that is not about its extension type.
-fn geometry_field(source: &Field, kind: GeoArrowType, nullable: bool) -> Field {
-    let field = kind.to_field(source.name(), nullable);
-    let mut metadata = field.metadata().clone();
-    for (key, value) in source.metadata() {
-        if !key.starts_with("ARROW:extension:") {
-            metadata.insert(key.clone(), value.clone());
+impl WkbRows {
+    fn new(rows: usize) -> Self {
+        let mut ends = Vec::with_capacity(rows + 1);
+        ends.push(0);
+        Self {
+            bytes: Vec::new(),
+            ends,
         }
     }
-    field.with_metadata(metadata)
-}
 
-/// The field of a strict point column. It keeps the name and CRS of `source`.
-pub fn point_field(source: &Field, dimension: Dimension) -> Field {
-    geometry_field(source, point_type(dimension, metadata(source)).into(), false)
-}
-
-/// The field of a strict line column. It keeps the name and CRS of `source`.
-pub fn line_field(source: &Field, dimension: Dimension) -> Field {
-    geometry_field(source, line_type(dimension, metadata(source)).into(), false)
-}
-
-/// The field of a WKB column. It keeps the name and CRS of `source`.
-pub fn wkb_field(source: &Field) -> Field {
-    let wkb = GeoArrowType::Wkb(WkbType::new(metadata(source)));
-    geometry_field(source, wkb, source.is_nullable())
-}
-
-/// The dimensions of a strict point or line column, from its field.
-pub fn strict_dimension(field: &Field) -> Option<Dimension> {
-    match geoarrow_type(field).ok()? {
-        kind @ (GeoArrowType::Point(_) | GeoArrowType::LineString(_)) => kind.dimension(),
-        _ => None,
-    }
-}
-
-/// The coordinates of a strict point column, or of the vertices of a strict line column.
-pub fn strict_coordinates(array: &dyn Array) -> Option<&[f64]> {
-    let list = array.as_any().downcast_ref::<FixedSizeListArray>()?;
-    let values = list.values().as_any().downcast_ref::<Float64Array>()?;
-    let start = list.value_offset_at(0);
-    Some(&values.values()[start..start + list.value_length() as usize * list.len()])
-}
-
-/// Write a strict point or line column as little-endian ISO WKB, with the
-/// writer of the `wkb` crate. The `geoarrow-array` crate gives each row as a
-/// geometry that the writer takes.
-pub fn to_wkb(array: &dyn Array, kind: &GeoArrowType) -> Result<BinaryArray, String> {
-    let options = WriteOptions {
-        endianness: Endianness::LittleEndian,
-    };
-    let failed = |error: &dyn std::fmt::Display| format!("geometry column cannot be written as WKB: {error}");
-    let mut bytes = Vec::new();
-    let mut ends = Vec::with_capacity(array.len() + 1);
-    ends.push(0i32);
-    let mut end_of_row = |bytes: &Vec<u8>| -> Result<(), String> {
-        let end = i32::try_from(bytes.len());
-        ends.push(end.map_err(|_| "geometry column is too large to write as WKB in one batch")?);
+    fn end_row(&mut self) -> Result<(), String> {
+        let end = i32::try_from(self.bytes.len());
+        self.ends
+            .push(end.map_err(|_| "geometry column is too large to write as WKB in one batch")?);
         Ok(())
-    };
-    match kind {
-        GeoArrowType::Point(point) => {
-            let points = PointArray::try_from((array, point.clone()))
-                .map_err(|error| format!("geometry column is not a strict point column: {error}"))?;
-            for point in points.iter_values() {
-                let point = point.map_err(|error| failed(&error))?;
-                write_point(&mut bytes, &point, &options).map_err(|error| failed(&error))?;
-                end_of_row(&bytes)?;
-            }
-        }
-        GeoArrowType::LineString(line) => {
-            let lines = LineStringArray::try_from((array, line.clone()))
-                .map_err(|error| format!("geometry column is not a strict line column: {error}"))?;
-            for line in lines.iter_values() {
-                let line = line.map_err(|error| failed(&error))?;
-                write_line_string(&mut bytes, &line, &options).map_err(|error| failed(&error))?;
-                end_of_row(&bytes)?;
-            }
-        }
-        _ => return Err("only strict point and line columns can be written as WKB".to_string()),
     }
-    // the bytes grew as they were written: give back what was not used
-    bytes.shrink_to_fit();
-    Ok(BinaryArray::new(
-        OffsetBuffer::new(ScalarBuffer::from(ends)),
-        Buffer::from_vec(bytes),
-        None,
-    ))
+
+    fn finish(mut self) -> BinaryArray {
+        // the bytes grew as they were written: give back what was not used
+        self.bytes.shrink_to_fit();
+        BinaryArray::new(
+            OffsetBuffer::new(ScalarBuffer::from(self.ends)),
+            Buffer::from_vec(self.bytes),
+            None,
+        )
+    }
+}
+
+const WRITE: WriteOptions = WriteOptions {
+    endianness: Endianness::LittleEndian,
+};
+
+fn not_written(error: impl std::fmt::Display) -> String {
+    format!("geometry column cannot be written as WKB: {error}")
+}
+
+/// Write the points of a network as little-endian ISO WKB.
+pub fn points_to_wkb(points: &PointArray) -> Result<BinaryArray, String> {
+    let mut rows = WkbRows::new(points.len());
+    for point in points.iter_values() {
+        write_point(&mut rows.bytes, &point.map_err(not_written)?, &WRITE).map_err(not_written)?;
+        rows.end_row()?;
+    }
+    Ok(rows.finish())
+}
+
+/// Write the lines of a network as little-endian ISO WKB.
+pub fn lines_to_wkb(lines: &LineStringArray) -> Result<BinaryArray, String> {
+    let mut rows = WkbRows::new(lines.len());
+    for line in lines.iter_values() {
+        write_line_string(&mut rows.bytes, &line.map_err(not_written)?, &WRITE).map_err(not_written)?;
+        rows.end_row()?;
+    }
+    Ok(rows.finish())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use arrow::datatypes::Fields;
     use std::collections::HashMap;
 
-    const EXTENSION_NAME: &str = "ARROW:extension:name";
-    const EXTENSION_METADATA: &str = "ARROW:extension:metadata";
+    use super::*;
+    use arrow::array::{Float64Array, LargeListArray, StructArray};
+    use arrow::datatypes::{DataType, Fields};
 
-    /// ISO WKB for a point or a line, in either byte order.
+    /// ISO WKB for a point (`kind` 1) or a line (`kind` 2), in either byte order.
     fn wkb(kind: u32, dimension: Dimension, numbers: &[f64], little: bool) -> Vec<u8> {
+        let code = kind + 1000 * u32::from(has_z(dimension)) + 2000 * u32::from(has_m(dimension));
         let mut bytes = vec![u8::from(little)];
         let put = |bytes: &mut Vec<u8>, value: &[u8]| {
             if little {
@@ -723,7 +691,6 @@ mod tests {
                 bytes.extend(value.iter().rev());
             }
         };
-        let code = kind + 1000 * u32::from(has_z(dimension)) + 2000 * u32::from(has_m(dimension));
         put(&mut bytes, &code.to_le_bytes());
         if kind == 2 {
             put(
@@ -737,345 +704,211 @@ mod tests {
         bytes
     }
 
-    fn wkb_point(x: f64, y: f64) -> Vec<u8> {
-        wkb(1, Dimension::XY, &[x, y], true)
+    fn wkb_field() -> Field {
+        Field::new("geometry", DataType::Binary, true)
     }
 
-    fn wkb_line(numbers: &[f64]) -> Vec<u8> {
-        wkb(2, Dimension::XY, numbers, true)
+    fn marked(data_type: DataType, name: &str) -> Field {
+        let metadata = HashMap::from([("ARROW:extension:name".to_string(), name.to_string())]);
+        Field::new("geometry", data_type, true).with_metadata(metadata)
     }
 
-    /// The type of a column of WKB.
-    fn wkb_type() -> GeoArrowType {
-        geoarrow_type(&Field::new("geometry", DataType::Binary, true)).unwrap()
+    fn binary(values: Vec<Option<Vec<u8>>>) -> ArrayRef {
+        Arc::new(BinaryArray::from_iter(values))
     }
 
-    /// The type of a strict column of points or lines.
-    fn strict_type(lines: bool, dimension: Dimension) -> GeoArrowType {
-        if lines {
-            line_type(dimension, Arc::default()).into()
-        } else {
-            point_type(dimension, Arc::default()).into()
-        }
-    }
-
-    fn flaws_of_points(array: &dyn Array, kind: &GeoArrowType) -> (Points, Vec<(usize, Flaw)>) {
+    /// Read lines, and return them with the flaws that were reported.
+    fn lines(field: &Field, arrays: &[ArrayRef]) -> (Column<LineStringArray>, Vec<(u64, Flaw)>) {
         let mut flaws = Vec::new();
-        let mut first = kind.dimension();
-        let points = points_of(array, kind, &mut first, |row, flaw| flaws.push((row, flaw))).unwrap();
-        (points, flaws)
+        let column = read_lines(field, arrays, |row, flaw| flaws.push((row, flaw))).unwrap();
+        (column, flaws)
     }
 
-    fn flaws_of_lines(array: &dyn Array, kind: &GeoArrowType) -> (Lines, Vec<(usize, Flaw)>) {
+    fn points(field: &Field, arrays: &[ArrayRef]) -> (Column<PointArray>, Vec<(u64, Flaw)>) {
         let mut flaws = Vec::new();
-        let mut first = kind.dimension();
-        let lines = lines_of(array, kind, &mut first, |row, flaw| flaws.push((row, flaw))).unwrap();
-        (lines, flaws)
+        let column = read_points(field, arrays, |row, flaw| flaws.push((row, flaw))).unwrap();
+        (column, flaws)
     }
 
     #[test]
-    fn wkb_points_are_read_and_other_rows_reported() {
-        let mut long = wkb_point(3.0, 4.0);
-        long.push(0);
-        let values: Vec<Option<Vec<u8>>> = vec![
-            Some(wkb_point(1.5, -2.0)),
-            None,
-            Some(wkb_line(&[0.0, 0.0, 1.0, 1.0])),
-            Some(wkb_point(f64::NAN, f64::NAN)),
-            Some(wkb(1, Dimension::XYZ, &[0.0, 0.0, 9.0], true)),
-            Some(vec![1, 1, 0]),
-            Some(vec![1, 3, 0, 0, 0, 0, 0, 0, 0]),
-            Some(wkb_point(f64::INFINITY, 0.0)),
-            Some(long),
-            // a compound curve, which is a kind of geometry that the reader does not know
-            Some(vec![1, 9, 0, 0, 0, 0, 0, 0, 0]),
-        ];
-        let array = BinaryArray::from_iter(values);
-        let (points, flaws) = flaws_of_points(&array, &wkb_type());
-        assert_eq!(points.point(0), [1.5, -2.0]);
-        assert_eq!(points.size, 2);
-        assert_eq!(
-            points.ok,
-            [true, false, false, false, false, false, false, false, false, false]
-        );
-        let mixed = Flaw::Mixed {
-            found: Dimension::XYZ,
-            first: Dimension::XY,
-        };
-        assert_eq!(
-            flaws,
-            [
-                (1, Flaw::Null),
-                (2, Flaw::Type("line")),
-                (3, Flaw::Empty),
-                (4, mixed),
-                (5, Flaw::Malformed),
-                (6, Flaw::Type("polygon")),
-                (8, Flaw::Malformed),
-                (9, Flaw::Malformed),
-                (7, Flaw::NotFinite),
-            ]
-        );
-        assert_eq!(
-            mixed.describe("point"),
-            "XYZ coordinates where the first row has XY"
-        );
-    }
-
-    #[test]
-    fn wkb_lines_are_read_in_either_byte_order() {
-        let numbers = [0.0, 0.5, 2.0, 3.0, -4.0, 5.0];
-        let mut short = wkb_line(&numbers[..2]);
-        short[5] = 2;
-        let values: Vec<Option<Vec<u8>>> = vec![
-            Some(wkb_line(&numbers)),
-            Some(wkb(2, Dimension::XY, &numbers[..4], false)),
-            Some(wkb_line(&numbers[..2])),
-            Some(wkb_line(&[])),
-            Some(wkb_point(0.0, 0.0)),
-            Some(short),
-            Some(wkb_line(&[0.0, 0.0, f64::NAN, 1.0])),
-        ];
-        let array = LargeBinaryArray::from_iter(values);
-        let kind = geoarrow_type(&Field::new("geometry", DataType::LargeBinary, true)).unwrap();
-        let (lines, flaws) = flaws_of_lines(&array, &kind);
-        assert_eq!(lines.line(0), numbers);
-        assert_eq!(lines.line(1), &numbers[..4]);
-        assert_eq!(lines.ok, [true, true, false, false, false, false, false]);
-        assert_eq!(
-            flaws,
-            [
-                (2, Flaw::OneVertex),
-                (3, Flaw::Empty),
-                (4, Flaw::Type("point")),
-                (5, Flaw::Malformed),
-                (6, Flaw::NotFinite),
-            ]
-        );
-    }
-
-    #[test]
-    fn z_and_m_are_read_from_either_form_of_wkb() {
-        let numbers = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
-        for (dimension, flags) in [
-            (Dimension::XYZ, 0x8000_0000u32),
-            (Dimension::XYM, 0x4000_0000),
-            (Dimension::XYZM, 0xc000_0000),
-        ] {
+    fn wkb_is_decoded_in_either_byte_order_and_form() {
+        let numbers: [f64; 6] = [0.0, 0.5, 2.0, 3.0, -4.0, 5.0];
+        for dimension in [Dimension::XY, Dimension::XYZ, Dimension::XYM] {
             let used = &numbers[..2 * dimension.size()];
-            let iso = wkb(2, dimension, used, false);
-            // the extended form, with an SRID
+            // the extended form, with flags for Z and M and an SRID
+            let flags = 0x8000_0000 * u32::from(has_z(dimension)) + 0x4000_0000 * u32::from(has_m(dimension));
             let mut extended = vec![1u8];
             extended.extend((2 | flags | 0x2000_0000).to_le_bytes());
             extended.extend(4326u32.to_le_bytes());
             extended.extend(2u32.to_le_bytes());
             extended.extend(used.iter().flat_map(|number| number.to_le_bytes()));
-            let array = BinaryArray::from_iter_values([iso, extended]);
-            let field = Field::new("geometry", DataType::Binary, true);
-            let mut flaws = Vec::new();
-            let column = [Arc::new(array) as ArrayRef];
-            let read = read_lines(&field, &column, |row, flaw| flaws.push((row, flaw))).unwrap();
+            let values = vec![
+                Some(wkb(2, dimension, used, true)),
+                Some(wkb(2, dimension, used, false)),
+                Some(extended),
+            ];
+            let (column, flaws) = lines(&wkb_field(), &[binary(values)]);
             assert!(flaws.is_empty());
-            assert_eq!(read.dimension, Some(dimension));
-            let lines = read.batches.into_iter().next().unwrap();
-            assert_eq!((lines.line(0), lines.line(1)), (used, used));
-
-            // as a strict column it is written back as ISO WKB with every number
-            let strict = line_array(lines.coords, lines.offsets, dimension);
-            let written = to_wkb(strict.as_ref(), &strict_type(true, dimension)).unwrap();
-            assert_eq!(written.value(0), wkb(2, dimension, used, true));
-            let strict_field = line_field(&field, dimension);
-            assert_eq!(strict_dimension(&strict_field), Some(dimension));
-            assert_eq!(strict_field.data_type(), strict.data_type());
+            assert_eq!(column.dimension, Some(dimension));
+            let view = Lines::new(&column.batches[0]);
+            assert_eq!((view.line(0), view.line(1), view.line(2)), (used, used, used));
+            // written back, it is little-endian ISO WKB with every number
+            let written = lines_to_wkb(&column.batches[0]).unwrap();
+            assert_eq!(written.value(1), wkb(2, dimension, used, true));
         }
     }
 
     #[test]
-    fn every_row_has_the_dimensions_of_the_first() {
-        let values = [
-            wkb(2, Dimension::XYZ, &[0.0, 0.0, 1.0, 1.0, 1.0, 1.0], true),
-            wkb_line(&[0.0, 0.0, 1.0, 1.0]),
-            wkb(2, Dimension::XYZ, &[1.0, 1.0, 1.0, 2.0, 2.0, 2.0], true),
+    fn rows_that_cannot_be_decoded_or_used_are_reported_once() {
+        let mut trailing = wkb(2, Dimension::XY, &[0.0, 0.0, 1.0, 1.0], true);
+        trailing.push(0);
+        let values = vec![
+            Some(wkb(2, Dimension::XY, &[0.0, 0.0, 1.0, 1.0], true)),
+            None,
+            Some(wkb(1, Dimension::XY, &[0.0, 0.0], true)),
+            Some(wkb(2, Dimension::XYZ, &[0.0, 0.0, 9.0, 1.0, 1.0, 9.0], true)),
+            Some(trailing),
+            Some(vec![1, 3, 0, 0, 0, 0, 0, 0, 0]),
+            Some(wkb(2, Dimension::XY, &[0.0, 0.0], true)),
+            Some(wkb(2, Dimension::XYZ, &[], true)),
+            Some(wkb(2, Dimension::XY, &[0.0, 0.0, f64::NAN, 1.0], true)),
         ];
-        let array = BinaryArray::from_iter_values(values);
-        let (lines, flaws) = flaws_of_lines(&array, &wkb_type());
-        let mixed = Flaw::Mixed {
-            found: Dimension::XY,
-            first: Dimension::XYZ,
-        };
-        assert_eq!(flaws, [(1, mixed)]);
-        assert_eq!(lines.offsets, [0, 2, 2, 4]);
-        assert_eq!(lines.line(2), [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
-
-        // the first row may be in an earlier batch, and rows are numbered through the column
-        let field = Field::new("geometry", DataType::Binary, true);
-        let earlier: ArrayRef = Arc::new(BinaryArray::from_iter_values([wkb_line(&[5.0, 5.0, 6.0, 6.0])]));
-        let column = [earlier, Arc::new(array)];
-        let mut flaws = Vec::new();
-        let read = read_lines(&field, &column, |row, flaw| flaws.push((row, flaw))).unwrap();
-        assert_eq!(read.dimension, Some(Dimension::XY));
-        assert_eq!(read.batches[1].ok, [false, true, false]);
+        let (column, flaws) = lines(
+            &wkb_field(),
+            &[binary(values[..4].to_vec()), binary(values[4..].to_vec())],
+        );
         let mixed = Flaw::Mixed {
             found: Dimension::XYZ,
             first: Dimension::XY,
         };
-        assert_eq!(flaws, [(1, mixed), (3, mixed)]);
-
-        let points =
-            BinaryArray::from_iter([None, Some(wkb(1, Dimension::XYZM, &[1.0, 2.0, 3.0, 4.0], true))]);
-        let (points, flaws) = flaws_of_points(&points, &wkb_type());
-        assert_eq!(flaws, [(0, Flaw::Null)]);
-        assert_eq!(points.point(1), [1.0, 2.0, 3.0, 4.0]);
-
-        // a column of WKB with no row that could be read has no dimensions
-        let nothing = [Arc::new(BinaryArray::from_iter([None::<&[u8]>])) as ArrayRef];
-        assert_eq!(read_points(&field, &nothing, |_, _| ()).unwrap().dimension, None);
-    }
-
-    #[test]
-    fn strict_arrays_round_trip_through_wkb() {
-        let coords = vec![0.0, 1.0, 2.5, -3.0, 1e300, f64::MIN_POSITIVE];
-        let (point, line) = (
-            strict_type(false, Dimension::XY),
-            strict_type(true, Dimension::XY),
+        // decoding reports first, through the column; then the check reports what it finds
+        assert_eq!(
+            flaws,
+            [
+                (2, Flaw::Type("point")),
+                (3, mixed),
+                (4, Flaw::Malformed),
+                (5, Flaw::Type("polygon")),
+                (1, Flaw::Null),
+                (6, Flaw::OneVertex),
+                (7, Flaw::Empty),
+                (8, Flaw::NotFinite),
+            ]
         );
-        let points = point_array(coords.clone(), Dimension::XY);
-        let wkb = to_wkb(points.as_ref(), &point).unwrap();
-        let (read, flaws) = flaws_of_points(&wkb, &wkb_type());
-        assert!(flaws.is_empty());
-        assert_eq!(read.coords.as_ref(), coords);
-
-        let offsets = vec![0, 2, 3];
-        let lines = line_array(coords.clone(), offsets.clone(), Dimension::XY);
-        let wkb = to_wkb(lines.as_ref(), &line).unwrap();
-        let (read, flaws) = flaws_of_lines(&wkb, &wkb_type());
-        assert_eq!(flaws, [(1, Flaw::OneVertex)]);
-        assert_eq!((read.coords.as_ref(), read.offsets), (&coords[..], offsets));
-
-        // a slice writes only its own rows
-        let wkb = to_wkb(lines.slice(1, 1).as_ref(), &line).unwrap();
-        let (read, _) = flaws_of_lines(&wkb, &wkb_type());
-        assert_eq!(read.coords.as_ref(), &coords[4..]);
-        let (read, _) = flaws_of_points(points.slice(1, 2).as_ref(), &point);
-        assert_eq!(read.coords.as_ref(), &coords[2..]);
-        let (read, _) = flaws_of_lines(lines.slice(1, 1).as_ref(), &line);
-        assert_eq!((read.coords.as_ref(), read.offsets), (&coords[4..], vec![0, 1]));
+        assert_eq!(
+            column.ok,
+            [
+                vec![true, false, false, false],
+                vec![false, false, false, false, false]
+            ]
+        );
+        assert_eq!(
+            mixed.describe("line"),
+            "XYZ coordinates where the first row has XY"
+        );
     }
 
     #[test]
-    fn geoarrow_layouts_are_read() {
+    fn points_are_decoded_with_the_dimensions_of_a_later_batch() {
+        // the first batch has no point to tell the dimensions from
+        let first = binary(vec![None]);
+        let second = binary(vec![
+            Some(wkb(1, Dimension::XYZM, &[1.0, 2.0, 3.0, 4.0], true)),
+            Some(wkb(1, Dimension::XYZM, &[f64::NAN, f64::NAN, 0.0, 0.0], true)),
+            Some(wkb(
+                2,
+                Dimension::XYZM,
+                &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+                true,
+            )),
+        ]);
+        let (column, flaws) = points(&wkb_field(), &[first, second]);
+        assert_eq!(
+            flaws,
+            [(3, Flaw::Type("line")), (0, Flaw::Null), (2, Flaw::Empty)]
+        );
+        assert_eq!(column.dimension, Some(Dimension::XYZM));
+        assert_eq!(column.batches[0].coords().dim(), Dimension::XYZM);
+        assert_eq!(point(&column.batches[1], 0), [1.0, 2.0, 3.0, 4.0]);
+        let written = points_to_wkb(&column.batches[1].slice(0, 1)).unwrap();
+        assert_eq!(
+            written.value(0),
+            wkb(1, Dimension::XYZM, &[1.0, 2.0, 3.0, 4.0], true)
+        );
+    }
+
+    #[test]
+    fn geoarrow_is_read_in_either_layout_and_when_sliced() {
         let column = |values: Vec<f64>| Arc::new(Float64Array::from(values)) as ArrayRef;
         let fields = Fields::from(
-            ["x", "y", "m"]
+            ["x", "y", "z"]
                 .map(|name| Field::new(name, DataType::Float64, false))
                 .to_vec(),
         );
         let columns = vec![
-            column(vec![0.0, 1.0, 2.0]),
-            column(vec![5.0, 6.0, 7.0]),
-            column(vec![0.1, 0.2, 0.3]),
+            column(vec![0.0, 1.0, 2.0, 3.0]),
+            column(vec![5.0, 6.0, 7.0, 8.0]),
+            column(vec![0.1, 0.2, 0.3, f64::INFINITY]),
         ];
-        let separated = StructArray::new(fields.clone(), columns, None);
-        let point = PointType::new(Dimension::XYM, Arc::default()).with_coord_type(CoordType::Separated);
-        // the field of the array is the one that the type gives
-        let kind = geoarrow_type(&point.to_field("geometry", true)).unwrap();
-        assert_eq!(&kind.to_data_type(), separated.data_type());
-        let (points, flaws) = flaws_of_points(&separated, &kind);
-        assert!(flaws.is_empty());
-        assert_eq!(points.size, 3);
+        let separated: ArrayRef = Arc::new(StructArray::new(fields.clone(), columns, None));
+        let field = marked(separated.data_type().clone(), "geoarrow.point");
+        let (read, flaws) = points(&field, &[separated.slice(1, 3)]);
+        assert_eq!(flaws, [(2, Flaw::NotFinite)]);
+        assert_eq!(read.dimension, Some(Dimension::XYZ));
+        assert_eq!(point(&read.batches[0], 0), [1.0, 6.0, 0.2]);
+
+        // lines over the same coordinates, in a large list: two vertices, none, one, and a null row
+        let item = Arc::new(Field::new("vertices", DataType::Struct(fields), false));
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 2, 2, 3, 3]));
+        let nulls = NullBuffer::from(vec![true, true, true, false]);
+        let list: ArrayRef = Arc::new(LargeListArray::new(item, offsets, separated, Some(nulls)));
+        let field = marked(list.data_type().clone(), "geoarrow.linestring");
+        let (read, flaws) = lines(&field, &[list.slice(0, 2), list.slice(2, 2)]);
+        assert_eq!(flaws, [(1, Flaw::Empty), (2, Flaw::OneVertex), (3, Flaw::Null)]);
         assert_eq!(
-            points.coords.as_ref(),
-            [0.0, 5.0, 0.1, 1.0, 6.0, 0.2, 2.0, 7.0, 0.3]
+            Lines::new(&read.batches[0]).line(0),
+            [0.0, 5.0, 0.1, 1.0, 6.0, 0.2]
         );
-        // an array that does not have the numbers of its type is refused
-        let with_z = GeoArrowType::from(point.clone().with_dimension(Dimension::XYZ));
-        let mut first = None;
-        let error = points_of(&separated, &with_z, &mut first, |_, _| ())
-            .err()
-            .unwrap();
-        assert!(error.contains("which are not XYZ numbers"), "{error}");
-
-        let item = Arc::new(Field::new("item", DataType::Struct(fields), false));
-        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0i64, 2, 2, 3]));
-        let lines = LargeListArray::new(item, offsets, Arc::new(separated), None);
-        let line = LineStringType::new(Dimension::XYM, Arc::default()).with_coord_type(CoordType::Separated);
-        let (lines, flaws) = flaws_of_lines(&lines, &line.into());
-        assert_eq!(flaws, [(1, Flaw::Empty), (2, Flaw::OneVertex)]);
-        assert_eq!(lines.line(0), [0.0, 5.0, 0.1, 1.0, 6.0, 0.2]);
-
-        // a null number is read as not finite, and a null point as null
-        let xyz = Float64Array::from(vec![Some(0.0), Some(1.0), None, Some(2.0), Some(3.0), Some(9.0)]);
-        let field = Arc::new(Field::new("xyz", DataType::Float64, true));
-        let with_z = FixedSizeListArray::new(field, 3, Arc::new(xyz), Some(vec![true, true].into()));
-        let (points, flaws) = flaws_of_points(&with_z, &strict_type(false, Dimension::XYZ));
-        assert_eq!(flaws, [(0, Flaw::NotFinite)]);
-        assert_eq!(points.point(1), [2.0, 3.0, 9.0]);
+        assert_eq!(Lines::new(&read.batches[1]).line(0), [2.0, 7.0, 0.3]);
     }
 
     #[test]
-    fn the_geometry_column_and_its_crs_are_found() {
-        let wkb = Field::new("shape", DataType::Binary, true).with_metadata(HashMap::from([
-            (EXTENSION_NAME.to_string(), "geoarrow.wkb".to_string()),
-            (
-                EXTENSION_METADATA.to_string(),
-                r#"{"crs": "EPSG:4326"}"#.to_string(),
-            ),
-            ("note".to_string(), "kept".to_string()),
-        ]));
-        let plain = Field::new("geometry", DataType::Binary, true);
-        let schema = Schema::new(vec![
-            Field::new("id", DataType::UInt64, false),
-            plain.clone(),
-            wkb.clone(),
-        ]);
-        assert_eq!(find(&schema, None), Ok(Some(2)));
-        assert_eq!(find(&schema, Some("geometry")), Ok(Some(1)));
-        assert!(find(&schema, Some("missing")).is_err());
-        assert_eq!(find(&Schema::new(vec![plain.clone()]), None), Ok(Some(0)));
-        assert_eq!(find(&Schema::empty(), None), Ok(None));
-
-        assert_eq!(crs(&wkb), Some(serde_json::json!("EPSG:4326")));
-        assert_eq!(crs(&plain), None);
-        assert!(matches!(geoarrow_type(&plain), Ok(GeoArrowType::Wkb(_))));
-        let strict = point_field(&wkb, Dimension::XY);
-        assert!(matches!(geoarrow_type(&strict), Ok(GeoArrowType::Point(_))));
-        assert_eq!((strict.name().as_str(), crs(&strict)), ("shape", crs(&wkb)));
-        assert_eq!(strict.metadata().get("note").map(String::as_str), Some("kept"));
-        let back = wkb_field(&strict);
-        assert_eq!((back.data_type(), crs(&back)), (&DataType::Binary, crs(&wkb)));
-    }
-
-    #[test]
-    fn a_field_is_geometry_only_where_its_type_says_so() {
-        let error = geoarrow_type(&Field::new("id", DataType::UInt64, false));
+    fn columns_that_are_not_what_is_wanted_are_refused() {
+        let refused = |field: &Field| read_lines(field, &[], |_, _| ()).err().unwrap();
+        let point_type = point_field("geometry", Dimension::XY, Arc::default());
         assert_eq!(
-            error.err().unwrap(),
-            "geometry column has type UInt64, which is not geometry"
+            refused(&point_type),
+            "geometry column is encoded as geoarrow.point where lines are needed"
         );
-        // a list of coordinates without an extension name is not taken as lines
-        let lines = line_type(Dimension::XY, Arc::default());
-        let unmarked = Field::new("geometry", lines.data_type(), true);
-        assert!(geoarrow_type(&unmarked).is_err());
-        let marked = lines.to_field("geometry", true);
-        assert!(matches!(geoarrow_type(&marked), Ok(GeoArrowType::LineString(_))));
-        // an extension name with a type that it does not allow is refused
-        let wrong = marked.clone().with_data_type(DataType::Binary);
-        let error = geoarrow_type(&wrong).err().unwrap();
-        assert!(
-            error.starts_with("geometry column is not valid geoarrow.linestring"),
-            "{error}"
-        );
-
-        // another encoding is named when points or lines are asked for, even of a column with no rows
-        let text = Field::new("geometry", DataType::Utf8, true);
-        let nothing: [ArrayRef; 0] = [];
+        let list = DataType::new_list(DataType::Float64, false);
         assert_eq!(
-            read_lines(&text, &nothing, |_, _| ()).err().unwrap(),
-            "geometry column is encoded as geoarrow.wkt where lines are needed"
+            refused(&Field::new("geometry", list, true)),
+            "geometry column has type List(non-null Float64), which is not geometry"
         );
+        let line_type = line_field("geometry", Dimension::XYM, Arc::default());
+        let error = read_points(&line_type, &[], |_, _| ()).err().unwrap();
         assert_eq!(
-            read_points(&marked, &nothing, |_, _| ()).err().unwrap(),
+            error,
             "geometry column is encoded as geoarrow.linestring where points are needed"
         );
+    }
+
+    #[test]
+    fn the_geometry_column_is_the_first_marked_as_geoarrow() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::UInt64, false),
+            Field::new("geometry", DataType::Binary, true),
+            marked(DataType::Binary, "geoarrow.wkb").with_name("shape"),
+            marked(DataType::Binary, "geoarrow.wkb").with_name("other"),
+        ]);
+        assert_eq!(column(&schema), Some(2));
+        assert_eq!(
+            column(&Schema::new(vec![Field::new("geometry", DataType::Binary, true)])),
+            None
+        );
+        assert_eq!(place_key(&[-0.0, 1.0]), place_key(&[0.0, 1.0]));
+        assert_ne!(place_key(&[0.0, 1.0, 2.0]), place_key(&[0.0, 1.0, 3.0]));
+        assert_eq!(place(Dimension::XYZM), Dimension::XYZ);
+        assert_eq!(place(Dimension::XYM), Dimension::XY);
     }
 }

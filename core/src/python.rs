@@ -11,15 +11,14 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 
-use crate::network::{Network, Table};
+use crate::network::Network;
+use crate::problems::Problems;
+use crate::table::Table;
 
 const STREAM: &CStr = c"arrow_array_stream";
 
-/// Read a table from an object with an `__arrow_c_stream__` method. `None` gives an empty table.
-fn table_from(source: Option<&Bound<'_, PyAny>>, geometry: Option<&str>) -> PyResult<Table> {
-    let Some(source) = source else {
-        return Ok(Table::empty());
-    };
+/// Read a table from an object with an `__arrow_c_stream__` method.
+fn table_from(source: &Bound<'_, PyAny>) -> PyResult<Table> {
     if !source.hasattr("__arrow_c_stream__")? {
         return Err(PyTypeError::new_err(
             "expected an Arrow table: an object with __arrow_c_stream__",
@@ -37,7 +36,7 @@ fn table_from(source: Option<&Bound<'_, PyAny>>, geometry: Option<&str>) -> PyRe
     let schema = reader.schema();
     let batches: Result<Vec<RecordBatch>, _> = reader.collect();
     let batches = batches.map_err(|error| PyValueError::new_err(error.to_string()))?;
-    Table::try_new(schema, batches, geometry).map_err(PyValueError::new_err)
+    Table::try_new(schema, batches).map_err(PyValueError::new_err)
 }
 
 /// Hand a table to Python as an Arrow C stream capsule.
@@ -48,18 +47,21 @@ fn stream<'py>(py: Python<'py>, table: &Table) -> PyResult<Bound<'py, PyCapsule>
     PyCapsule::new_with_value(py, stream, STREAM)
 }
 
-fn export<'py>(py: Python<'py>, table: &Table, wkb: bool) -> PyResult<Bound<'py, PyCapsule>> {
-    if wkb {
-        let table = py
-            .detach(|| table.with_wkb_geometry())
-            .map_err(PyValueError::new_err)?;
-        stream(py, &table)
-    } else {
-        stream(py, table)
-    }
+fn refused(problems: Problems) -> PyErr {
+    PyValueError::new_err(problems.to_string())
 }
 
-/// A network of nodes and edges held as Arrow tables.
+/// The table of the problems of a result, which is empty if there are none.
+fn problems_of<'py, T>(
+    py: Python<'py>,
+    result: Result<T, Problems>,
+    heading: &'static str,
+) -> PyResult<Bound<'py, PyCapsule>> {
+    let problems = result.err().unwrap_or_else(|| Problems::new(heading));
+    stream(py, &problems.table())
+}
+
+/// A network of nodes and edges that form a consistent topology.
 #[pyclass(name = "Network", module = "snkit._core", frozen)]
 struct PyNetwork {
     inner: Network,
@@ -67,134 +69,107 @@ struct PyNetwork {
 
 #[pymethods]
 impl PyNetwork {
+    /// Check that tables of nodes and edges form a network. Raises ValueError with every problem found.
     #[new]
-    #[pyo3(signature = (nodes=None, edges=None, nodes_geometry=None, edges_geometry=None))]
-    fn new(
-        nodes: Option<&Bound<'_, PyAny>>,
-        edges: Option<&Bound<'_, PyAny>>,
-        nodes_geometry: Option<&str>,
-        edges_geometry: Option<&str>,
-    ) -> PyResult<Self> {
-        let nodes = table_from(nodes, nodes_geometry)?;
-        let edges = table_from(edges, edges_geometry)?;
-        Ok(Self {
-            inner: Network::new(nodes, edges),
-        })
+    fn new(py: Python<'_>, nodes: &Bound<'_, PyAny>, edges: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let (nodes, edges) = (table_from(nodes)?, table_from(edges)?);
+        let inner = py
+            .detach(|| Network::from_tables(&nodes, &edges))
+            .map_err(refused)?;
+        Ok(Self { inner })
     }
 
-    /// A strict network with an edge for each line and a node where lines start or end.
+    /// Every problem that stops tables of nodes and edges from forming a network, as an Arrow C stream capsule.
+    #[staticmethod]
+    fn problems<'py>(
+        py: Python<'py>,
+        nodes: &Bound<'py, PyAny>,
+        edges: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let (nodes, edges) = (table_from(nodes)?, table_from(edges)?);
+        let checked = py.detach(|| Network::from_tables(&nodes, &edges));
+        problems_of(py, checked, "the network is not strict")
+    }
+
+    /// A network with an edge for each line and a node where lines start or end.
     /// Raises ValueError with every problem found.
     #[staticmethod]
-    #[pyo3(signature = (lines, geometry=None))]
-    fn from_lines(py: Python<'_>, lines: &Bound<'_, PyAny>, geometry: Option<&str>) -> PyResult<Self> {
-        let lines = table_from(Some(lines), geometry)?;
-        match py.detach(|| Network::from_lines(&lines)) {
-            Ok(inner) => Ok(Self { inner }),
-            Err(error) => Err(PyValueError::new_err(error.to_string())),
-        }
+    fn from_lines(py: Python<'_>, lines: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let lines = table_from(lines)?;
+        let inner = py.detach(|| Network::from_lines(&lines)).map_err(refused)?;
+        Ok(Self { inner })
     }
 
-    /// A loose network with these nodes and the edges of this network.
-    #[pyo3(signature = (nodes, geometry=None))]
-    fn with_nodes(&self, nodes: &Bound<'_, PyAny>, geometry: Option<&str>) -> PyResult<Self> {
-        Ok(Self {
-            inner: self.inner.with_nodes(table_from(Some(nodes), geometry)?),
-        })
+    /// Every problem that stops lines from forming a network, as an Arrow C stream capsule.
+    #[staticmethod]
+    fn line_problems<'py>(py: Python<'py>, lines: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyCapsule>> {
+        let lines = table_from(lines)?;
+        let made = py.detach(|| Network::from_lines(&lines));
+        problems_of(py, made, "the lines cannot form a network")
     }
 
-    /// A loose network with these edges and the nodes of this network.
-    #[pyo3(signature = (edges, geometry=None))]
-    fn with_edges(&self, edges: &Bound<'_, PyAny>, geometry: Option<&str>) -> PyResult<Self> {
-        Ok(Self {
-            inner: self.inner.with_edges(table_from(Some(edges), geometry)?),
-        })
+    /// The nodes as an Arrow C stream capsule. With `wkb`, the geometry is written as WKB.
+    #[pyo3(signature = (wkb=false))]
+    fn nodes<'py>(&self, py: Python<'py>, wkb: bool) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py
+            .detach(|| self.inner.nodes(wkb))
+            .map_err(PyValueError::new_err)?;
+        stream(py, &table)
+    }
+
+    /// The edges as an Arrow C stream capsule. With `wkb`, the geometry is written as WKB.
+    #[pyo3(signature = (wkb=false))]
+    fn edges<'py>(&self, py: Python<'py>, wkb: bool) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py
+            .detach(|| self.inner.edges(wkb))
+            .map_err(PyValueError::new_err)?;
+        stream(py, &table)
     }
 
     #[getter]
-    fn is_strict(&self) -> bool {
-        self.inner.is_strict()
+    fn nodes_geometry(&self) -> &str {
+        self.inner.nodes_geometry()
     }
 
-    /// The problems that stop this network from being strict.
-    fn problems(&self, py: Python<'_>) -> Vec<String> {
-        py.detach(|| self.inner.problems())
+    #[getter]
+    fn edges_geometry(&self) -> &str {
+        self.inner.edges_geometry()
     }
 
-    /// A strict network with the same nodes and edges. Raises ValueError with every problem found.
-    fn to_strict(&self, py: Python<'_>) -> PyResult<Self> {
-        match py.detach(|| self.inner.to_strict()) {
-            Ok(inner) => Ok(Self { inner }),
-            Err(error) => Err(PyValueError::new_err(error.to_string())),
-        }
+    #[getter]
+    fn num_nodes(&self) -> usize {
+        self.inner.num_nodes()
     }
 
-    /// The nodes as an Arrow C stream capsule. With `wkb`, strict geometry is written as WKB.
-    #[pyo3(signature = (wkb=false))]
-    fn nodes<'py>(&self, py: Python<'py>, wkb: bool) -> PyResult<Bound<'py, PyCapsule>> {
-        export(py, self.inner.nodes(), wkb)
-    }
-
-    /// The edges as an Arrow C stream capsule. With `wkb`, strict geometry is written as WKB.
-    #[pyo3(signature = (wkb=false))]
-    fn edges<'py>(&self, py: Python<'py>, wkb: bool) -> PyResult<Bound<'py, PyCapsule>> {
-        export(py, self.inner.edges(), wkb)
+    #[getter]
+    fn num_edges(&self) -> usize {
+        self.inner.num_edges()
     }
 
     /// The vertices along edges that are shared with other vertices, as an Arrow C stream capsule.
     fn shared_vertices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         let table = py.detach(|| self.inner.shared_vertices());
-        stream(
-            py,
-            &table.map_err(|error| PyValueError::new_err(error.to_string()))?,
-        )
+        stream(py, &table)
     }
 
-    /// Split edges at the vertices listed.
+    /// Split edges at the vertices listed. Raises ValueError with every problem found.
     fn split_edges_at_vertices(&self, py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let splits = table_from(Some(splits), None)?;
+        let splits = table_from(splits)?;
         let inner = py
             .detach(|| self.inner.split_edges_at_vertices(&splits))
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            .map_err(refused)?;
         Ok(Self { inner })
     }
 
-    /// Every problem that stops this network from being strict, as an Arrow C stream capsule.
-    fn problem_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
-        let table = py.detach(|| self.inner.problem_rows());
-        stream(py, &table)
-    }
-
-    /// Every problem that stops lines from forming a network, as an Arrow C stream capsule.
-    #[staticmethod]
-    #[pyo3(signature = (lines, geometry=None))]
-    fn line_problems<'py>(
+    /// Every problem that stops these splits from being applied, as an Arrow C stream capsule.
+    fn split_problems<'py>(
+        &self,
         py: Python<'py>,
-        lines: &Bound<'py, PyAny>,
-        geometry: Option<&str>,
+        splits: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let lines = table_from(Some(lines), geometry)?;
-        let table = py.detach(|| Network::line_problems(&lines));
-        stream(py, &table)
-    }
-
-    #[getter]
-    fn nodes_geometry(&self) -> Option<&str> {
-        self.inner.nodes().geometry_name()
-    }
-
-    #[getter]
-    fn edges_geometry(&self) -> Option<&str> {
-        self.inner.edges().geometry_name()
-    }
-
-    #[getter]
-    fn num_nodes(&self) -> usize {
-        self.inner.nodes().num_rows()
-    }
-
-    #[getter]
-    fn num_edges(&self) -> usize {
-        self.inner.edges().num_rows()
+        let splits = table_from(splits)?;
+        let split = py.detach(|| self.inner.split_edges_at_vertices(&splits));
+        problems_of(py, split, "the splits cannot be applied")
     }
 }
 

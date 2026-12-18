@@ -83,3 +83,14 @@ def all_coordinates(geometries):
         shapely.get_coordinates(geometry, include_z=geometry.has_z, include_m=geometry.has_m).tolist()
         for geometry in geometries
     ]
+
+
+def problems(network):
+    """What stops a network from being strict: the messages of the error that `to_strict` raises."""
+    try:
+        network.to_strict()
+    except ValueError as refused:
+        heading, *found = str(refused).split("\n- ")
+        assert heading == "the network is not strict:"
+        return found
+    return []

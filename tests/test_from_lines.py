@@ -9,7 +9,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 import shapely
-from helpers import arrow_options, assert_same_frame, place, to_arrow
+from helpers import arrow_options, assert_same_frame, place, problems, to_arrow
 from hypothesis import given
 from hypothesis import strategies as st
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
@@ -47,7 +47,7 @@ def test_the_network_is_strict_and_keeps_every_line(lines, options):
 
     assert network.is_strict
     # the check of a loose network does not depend on how the network was constructed
-    assert snkit.Network(network.nodes_arrow, network.edges_arrow).problems() == []
+    assert problems(snkit.Network(network.nodes_arrow, network.edges_arrow)) == []
 
     edges = network.edges
     assert list(edges.columns) == [*TOPOLOGY, *lines.columns]
@@ -238,7 +238,7 @@ def test_a_network_lists_every_row_that_stops_it_being_strict():
         {"table": "edges", "row": 1, "problem": "a to_id that is not the id of a node"},
         {"table": None, "row": None, "problem": "nodes and edges have different coordinate reference systems"},
     ]
-    assert broken.problems() == [
+    assert problems(broken) == [
         "edges: 2 rows with a to_id that is not the id of a node (0, 1)",
         "nodes and edges have different coordinate reference systems",
     ]
@@ -261,7 +261,9 @@ def test_the_geometry_column_keeps_its_name_and_other_inputs_are_taken():
     native = pa.table(lines.to_arrow(geometry_encoding="geoarrow"))
     assert from_lines(native).is_strict
     unmarked = pa.table({"shape": native["shape"]})
-    with pytest.raises(ValueError, match="lines: geometry column has type .*, which is not geometry"):
+    with pytest.raises(ValueError, match="lines: no geometry column"):
+        from_lines(unmarked)
+    with pytest.raises(ValueError, match="column 'shape' has type list.*, which is neither WKB nor marked as GeoArrow"):
         from_lines(unmarked, geometry="shape")
     with pytest.raises(TypeError, match="expected a GeoDataFrame"):
         from_lines([LineString([(0, 0), (1, 1)])])

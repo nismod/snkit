@@ -7,7 +7,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import shapely
-from helpers import assert_same_frame
+from helpers import assert_same_frame, problems
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
 
 import snkit
@@ -158,9 +158,40 @@ def test_a_strict_network_reports_its_state_and_goes_loose_on_assignment():
     assert strict.to_strict().is_strict
 
 
+def test_a_strict_network_has_topology_first_and_geometry_last():
+    nodes, edges = strict_frames()
+    # the columns in another order, with an attribute among the topology
+    nodes = nodes.assign(kind=["port", "city"])[["geometry", "kind", "id"]]
+    edges = edges[["name", "geometry", "to_id", "from_id", "id"]]
+    loose = snkit.Network(nodes, edges)
+    assert list(loose.edges.columns) == ["name", "geometry", "to_id", "from_id", "id"]
+
+    strict = loose.to_strict()
+    assert list(strict.nodes.columns) == ["id", "kind", "geometry"]
+    assert list(strict.edges.columns) == ["id", "from_id", "to_id", "name", "geometry"]
+    assert strict.edges_arrow.schema.names == ["id", "from_id", "to_id", "name", "geometry"]
+    assert_same_frame(strict.edges, edges[["id", "from_id", "to_id", "name", "geometry"]])
+    assert_same_frame(strict.nodes, nodes[["id", "kind", "geometry"]])
+
+
+def test_a_loose_network_gives_back_the_tables_it_was_given():
+    nodes, edges = strict_frames()
+    table = pa.table(edges.to_arrow(geometry_encoding="WKB"))
+    loose = snkit.Network(nodes, table)
+    assert loose.edges_arrow.equals(table)
+    # a strict network that is given a table is loose again, with its other table as it was held
+    strict = loose.to_strict()
+    strict.nodes = nodes.iloc[:1]
+    assert not strict.is_strict
+    assert strict.edges_arrow.schema.names == ["id", "from_id", "to_id", "name", "geometry"]
+    assert strict.problem_rows().to_pylist() == [
+        {"table": "edges", "row": 0, "problem": "a to_id that is not the id of a node"}
+    ]
+
+
 def test_a_network_from_snkit_1_tables_lists_why_it_is_not_strict(frames):
     network = snkit.Network(*frames)
-    assert network.problems() == [
+    assert problems(network) == [
         "nodes: 'id' must be unsigned 64-bit integers, found LargeUtf8",
         "edges: 'id' must be unsigned 64-bit integers, found LargeUtf8",
         "edges: 'from_id' must be unsigned 64-bit integers, found LargeUtf8",
@@ -168,7 +199,7 @@ def test_a_network_from_snkit_1_tables_lists_why_it_is_not_strict(frames):
     ]
     with pytest.raises(ValueError, match="the network is not strict:\n- nodes: 'id' must be"):
         network.to_strict()
-    assert snkit.Network().problems() == [
+    assert problems(snkit.Network()) == [
         "nodes: no 'id' column",
         "edges: no 'id' column",
         "edges: no 'from_id' column",
@@ -197,7 +228,7 @@ def test_arrow_tables_are_taken_without_geopandas():
     assert strict.edges.geometry.tolist() == [LineString([(0, 0), (1, 1)])]
     held = strict.edges_arrow
     assert held.column("geometry").to_pylist() == [[[0.0, 0.0], [1.0, 1.0]]]
-    assert held.drop_columns("geometry").equals(edges.drop_columns("geometry"))
+    assert held.drop_columns("geometry").to_pylist() == edges.drop_columns("geometry").to_pylist()
 
     with pytest.raises(TypeError, match="expected a GeoDataFrame or an Arrow table"):
         snkit.Network([Point(0, 0)])
@@ -207,7 +238,7 @@ def test_a_table_without_geometry_is_held_and_is_not_strict():
     table = pandas.DataFrame({"id": [1, 2]})
     network = snkit.Network(table, table)
     assert network.nodes["id"].tolist() == [1, 2]
-    assert "nodes: no geometry column" in network.problems()
+    assert "nodes: no geometry column" in problems(network)
 
 
 def test_geoparquet_written_by_geopandas_is_read(tmp_path, frames):

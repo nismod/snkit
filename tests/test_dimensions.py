@@ -9,7 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import shapely
-from helpers import DIMENSIONS, all_coordinates, coordinate, line_wkb, wkb_table
+from helpers import DIMENSIONS, all_coordinates, coordinate, line_wkb, problems, wkb_table
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from shapely.geometry import LineString, Point
@@ -53,7 +53,7 @@ def test_lines_join_where_x_y_and_z_are_equal(drawn, batch):
     network = from_lines(table_of(lines, dimensions, batch))
 
     assert network.is_strict
-    assert snkit.Network(network.nodes_arrow, network.edges_arrow).problems() == []
+    assert problems(snkit.Network(network.nodes_arrow, network.edges_arrow)) == []
 
     place = node_places(network)
     edges = network.edges
@@ -141,16 +141,16 @@ def test_rows_must_all_have_the_same_dimensions():
 
 def test_nodes_and_edges_both_have_z_or_neither():
     network = from_lines(geopandas.GeoSeries([LineString([(0, 0, 1), (1, 0, 2)])]))
-    assert network.problems() == []
+    assert problems(network) == []
 
     flat_nodes = snkit.Network(network.nodes.assign(geometry=network.nodes.geometry.force_2d()), network.edges)
-    assert flat_nodes.problems() == ["nodes have XY coordinates and edges have XYZ: both need Z, or neither"]
+    assert problems(flat_nodes) == ["nodes have XY coordinates and edges have XYZ: both need Z, or neither"]
 
     nodes = network.nodes
     nodes.loc[0, "geometry"] = Point(nodes.geometry[0].x, nodes.geometry[0].y, 99)
     moved = snkit.Network(nodes, network.edges)
-    assert len(moved.problems()) == 1
-    assert "a line that does not" in moved.problems()[0]
+    assert len(problems(moved)) == 1
+    assert "a line that does not" in problems(moved)[0]
 
 
 def test_geoparquet_states_z_in_the_geometry_types(tmp_path):

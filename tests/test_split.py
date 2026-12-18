@@ -15,13 +15,13 @@ import pandas
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from helpers import all_coordinates, arrow_options, assert_same_frame, to_arrow
+from helpers import all_coordinates, arrow_options, assert_same_frame, problems, to_arrow
 from hypothesis import given
 from hypothesis import strategies as st
 from shapely.geometry import LineString
 
 import snkit
-from snkit.network import from_lines, match_shared_vertices, split_edges_at_vertices
+from snkit.network import from_lines, match_shared_vertices, split_edges_at_vertices, split_problems
 
 TOPOLOGY = ["id", "from_id", "to_id"]
 # a small grid, so that lines often share vertices
@@ -70,7 +70,7 @@ def check_split(before, after, split_edges):
     `split_edges` has the id of an edge once for each split of it.
     """
     assert after.is_strict
-    assert snkit.Network(after.nodes_arrow, after.edges_arrow).problems() == []
+    assert problems(snkit.Network(after.nodes_arrow, after.edges_arrow)) == []
 
     old_edges, new_edges = before.edges.set_index("id"), after.edges.set_index("id")
     assert new_edges.index.is_unique
@@ -232,18 +232,24 @@ def test_a_split_can_be_written_by_hand_or_have_its_node_removed():
 def test_splits_that_cannot_be_applied_are_refused():
     network = crossroads()
     cases = [
-        ({"edge": [9], "vertex": [1]}, "splits: edge 9 is not the id of an edge"),
-        ({"edge": [0], "vertex": [3]}, "splits: vertex 3 of edge 0 is not between the ends of its line"),
-        ({"edge": [2], "vertex": [0]}, "splits: vertex 0 of edge 2 is not between the ends of its line"),
-        ({"edge": [0, 0], "vertex": [1, 1]}, "splits: vertex 1 of edge 0 is listed more than once"),
-        ({"edge": [0], "vertex": [1], "node": [0]}, "splits: node 0 is not at vertex 1 of edge 0"),
-        ({"edge": [0], "vertex": [1], "node": [77]}, "splits: node 77 is not the id of a node"),
+        ({"edge": [9], "vertex": [1]}, "splits: 1 row with an edge that is not the id of an edge (0)"),
+        ({"edge": [0], "vertex": [3]}, "splits: 1 row with a vertex that is not between the ends of its line (0)"),
+        ({"edge": [2], "vertex": [0]}, "splits: 1 row with a vertex that is not between the ends of its line (0)"),
+        (
+            {"edge": [0, 0], "vertex": [1, 1]},
+            "splits: 1 row with a vertex that an earlier row lists for the same edge (1)",
+        ),
+        ({"edge": [0], "vertex": [1], "node": [0]}, "splits: 1 row with a node that is not at the vertex (0)"),
+        ({"edge": [0], "vertex": [1], "node": [77]}, "splits: 1 row with a node that is not the id of a node (0)"),
+        ({"edge": [-1], "vertex": [1]}, "splits: 1 row with a negative edge (0)"),
+        ({"edge": [0], "vertex": [None]}, "splits: 'vertex' must be whole numbers, found"),
         ({"edge": [0], "vertex": [1.0]}, "splits: 'vertex' must be whole numbers, found Float64"),
         ({"edge": [0]}, "splits: no 'vertex' column"),
     ]
     for splits, message in cases:
         with pytest.raises(ValueError) as refused:
             split_edges_at_vertices(network, pandas.DataFrame(splits))
+        assert str(refused.value).startswith("the splits cannot be applied:\n- ")
         assert message in str(refused.value)
 
     loose = snkit.Network(network.nodes, network.edges)
@@ -251,6 +257,35 @@ def test_splits_that_cannot_be_applied_are_refused():
         match_shared_vertices(loose)
     with pytest.raises(ValueError, match="needs a strict network"):
         split_edges_at_vertices(loose, pandas.DataFrame({"edge": [], "vertex": []}, dtype="int64"))
+    with pytest.raises(ValueError, match="needs a strict network"):
+        split_problems(loose, pandas.DataFrame({"edge": [], "vertex": []}, dtype="int64"))
+
+
+def test_every_split_that_cannot_be_applied_is_listed():
+    network = crossroads()
+    splits = pandas.DataFrame(
+        {
+            "edge": [0, 9, 0, 1, 0, 1],
+            "vertex": [1, 1, 3, 0, 1, 1],
+            "node": pandas.array([None, None, None, None, None, 77], dtype="UInt64"),
+        }
+    )
+    with pytest.raises(ValueError) as refused:
+        split_edges_at_vertices(network, splits)
+    # one message for each kind of problem, in the order the kinds were found
+    assert str(refused.value).split("\n- ")[1:] == [
+        "splits: 1 row with a vertex that an earlier row lists for the same edge (4)",
+        "splits: 2 rows with a vertex that is not between the ends of its line (2, 3)",
+        "splits: 1 row with a node that is not the id of a node (5)",
+        "splits: 1 row with an edge that is not the id of an edge (1)",
+    ]
+    # the table lists them in the order of the rows, and without those rows the rest is applied
+    problems = split_problems(network, splits)
+    assert problems["table"].to_pylist() == ["splits"] * 5
+    assert problems["row"].to_pylist() == [1, 2, 3, 4, 5]
+    good = splits.drop(index=problems["row"].to_pylist())
+    assert split_problems(network, good).num_rows == 0
+    assert len(split_edges_at_vertices(network, good).edges) == len(network.edges) + 1
 
 
 def test_lines_at_different_heights_do_not_share_a_vertex():

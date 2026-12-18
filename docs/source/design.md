@@ -43,9 +43,10 @@ paths that 2.0 does not take:
 
 The core is written in Rust and exchanges data as Arrow, with geometry as
 GeoArrow. It takes the GeoArrow types and their metadata from the
-`geoarrow-schema` crate, and reads and writes well-known binary (WKB) with the
-`wkb` crate. When it writes WKB, the `geoarrow-array` crate gives each row as
-a geometry that the writer takes.
+`geoarrow-schema` crate, holds geometry in the point and line arrays of the
+`geoarrow-array` crate, and reads and writes well-known binary (WKB) with the
+`wkb` crate. A WKB column is decoded into those arrays first, and one check
+then runs on the arrays whatever the column was encoded as.
 
 A network is an immutable value that holds a table of nodes and a table of
 edges. Topology IDs are unsigned 64-bit integers that snkit assigns. IDs from
@@ -68,6 +69,10 @@ network becomes strict through a build step constructor called by the user, and
 an operation that needs a strict network refuses a loose one with a message that
 names the constructor to call.
 
+A loose network is two tables with no behaviour, so it lives in the language
+binding: the Python `Network` holds its Arrow tables until it is made strict.
+A network in the Rust core is always strict.
+
 A strict network satisfies these invariants:
 
 - Node IDs are unique, and edge IDs are unique.
@@ -79,11 +84,28 @@ A strict network satisfies these invariants:
 - Nodes and edges both have Z, or neither does.
 - Both tables share one coordinate reference system (CRS).
 
-IDs are in columns named `id`, `from_id` and `to_id`. A strict network holds
-its geometry as GeoArrow points and lines with interleaved coordinates.
-Checking a network may therefore change how geometry is encoded, but it
-changes no coordinate and no other value. A network is refused, with a list
-of every problem found, if making it strict would need any value to change.
+IDs are in columns named `id`, `from_id` and `to_id`, and the geometry column
+is the one marked with a GeoArrow extension name, which the binding sets. A
+strict network holds this topology and geometry beside its attributes, which
+are every other column. Its tables are given back with `id` first, then
+`from_id` and `to_id` for edges, then the attributes in the order they came,
+then the geometry.
+
+A strict network holds its geometry as GeoArrow points and lines with
+interleaved coordinates. Checking a network may therefore change how geometry
+is encoded and the order of columns, but it changes no coordinate and no
+other value. A network is refused, with a list of every problem found, if
+making it strict would need any value to change.
+
+### Problems
+
+A constructor or an edit that refuses its input reports every problem, not
+the first. Problems are kept as rows: the table, the number of the row, and
+what is wrong with it. The error message groups them by kind, with a count
+and the first few rows. A companion function for each returns the rows as a
+table, so that the caller can find the rows to fix or leave out:
+`Network.problem_rows`, `snkit.network.line_problems` and
+`snkit.network.split_problems`.
 
 A strict network is a faithful record of the topology the user has. It is not
 necessarily clean. Isolated nodes, parallel edges, self-loops, zero-length
@@ -276,10 +298,6 @@ the caller, or for a pipeline written for one source such as OSM. The lines
 are also refused if a column is already named `id`, `from_id` or `to_id`. The
 caller renames such a column. Data that already has topology goes into a
 `Network` to be checked with `to_strict`.
-
-`snkit.network.line_problems` and `Network.problem_rows` return a table with
-a row for every problem, so that the caller can find the rows to fix or leave
-out.
 
 Step 2 is a matcher and an edit. `snkit.network.match_shared_vertices` lists
 each vertex along an edge that is at the same place as another vertex, with

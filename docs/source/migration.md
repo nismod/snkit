@@ -56,8 +56,10 @@ for node_id in node_ids:
 Creating a `Network` stores the tables as given, as before. Such a network is
 *loose*. `Network.to_strict()` checks that the tables form a consistent topology
 and returns a *strict* network, or raises an error that lists every problem.
-`Network.problems()` returns the same list, and `Network.problem_rows()` returns
-a table with the row of each problem.
+`Network.problem_rows()` returns a table with the row of each problem.
+
+A strict network gives its tables with `id` first, then `from_id` and `to_id`
+for edges, then every other column in the order it came, then the geometry.
 
 Functions from snkit 1 accept either kind of network. They return loose
 networks, and their IDs are text such as `node_0`, where a strict network needs

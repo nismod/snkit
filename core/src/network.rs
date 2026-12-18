@@ -1,171 +1,57 @@
-//! The network: a table of nodes and a table of edges.
+//! The network: nodes and edges, with their topology, geometry and attributes.
 
-use std::fmt;
 use std::sync::Arc;
 
-use arrow::datatypes::{Schema, SchemaRef};
-use arrow::record_batch::RecordBatch;
+use arrow::array::{ArrayRef, UInt64Array};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use geoarrow_array::array::{LineStringArray, PointArray};
+use geoarrow_array::GeoArrowArray;
 
-use crate::geometry::{self, GeoArrowType};
-use crate::report::Report;
+use crate::geometry::{self, Dimension, Metadata};
+use crate::problems::Problems;
+use crate::table::Table;
 use crate::{construct, split, strict};
 
-/// An Arrow table: a schema and the record batches that hold its rows.
-///
-/// The batches are shared, so a table is cheap to clone.
+/// The names of the columns that hold the topology of a network.
+pub(crate) const ID: &str = "id";
+pub(crate) const FROM: &str = "from_id";
+pub(crate) const TO: &str = "to_id";
+
+/// What the nodes or the edges have in common across their batches.
 #[derive(Debug, Clone)]
-pub struct Table {
-    schema: SchemaRef,
-    batches: Vec<RecordBatch>,
-    geometry: Option<usize>,
+pub(crate) struct Layout {
+    /// The schema of the attributes: every column that is not topology or geometry.
+    pub attributes: SchemaRef,
+    /// The name of the geometry column.
+    pub geometry: String,
+    /// The coordinate reference system of the geometry.
+    pub metadata: Arc<Metadata>,
+    /// The dimensions of every vertex.
+    pub dimension: Dimension,
 }
 
-impl Table {
-    /// A table from batches that all have `schema`.
-    ///
-    /// `geometry` names the geometry column. Without it, the geometry column
-    /// is the first with a GeoArrow extension name, or else a column named
-    /// `geometry`. A table need not have one.
-    pub fn try_new(
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-        geometry: Option<&str>,
-    ) -> Result<Self, String> {
-        if let Some(batch) = batches.iter().find(|batch| batch.schema() != schema) {
-            return Err(format!(
-                "a batch has schema {} where {} is expected",
-                batch.schema(),
-                schema
-            ));
-        }
-        let geometry = geometry::find(&schema, geometry)?;
-        Ok(Self {
-            schema,
-            batches,
-            geometry,
-        })
-    }
-
-    /// A table with no columns and no rows.
-    pub fn empty() -> Self {
-        Self {
-            schema: Arc::new(Schema::empty()),
-            batches: Vec::new(),
-            geometry: None,
-        }
-    }
-
-    pub(crate) fn from_parts(schema: SchemaRef, batches: Vec<RecordBatch>, geometry: Option<usize>) -> Self {
-        Self {
-            schema,
-            batches,
-            geometry,
-        }
-    }
-
-    pub fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    pub fn batches(&self) -> &[RecordBatch] {
-        &self.batches
-    }
-
-    pub fn num_rows(&self) -> usize {
-        self.batches.iter().map(RecordBatch::num_rows).sum()
-    }
-
-    /// The position of the geometry column, if the table has one.
-    pub fn geometry(&self) -> Option<usize> {
-        self.geometry
-    }
-
-    /// The name of the geometry column, if the table has one.
-    pub fn geometry_name(&self) -> Option<&str> {
-        self.geometry
-            .map(|index| self.schema.field(index).name().as_str())
-    }
-
-    /// This table with a strict point or line geometry column written as WKB.
-    /// A table with any other geometry column, or none, is returned as it is.
-    pub fn with_wkb_geometry(&self) -> Result<Table, String> {
-        let Some(index) = self.geometry else {
-            return Ok(self.clone());
-        };
-        let field = self.schema.field(index);
-        let kind = match geometry::geoarrow_type(field) {
-            Ok(kind @ (GeoArrowType::Point(_) | GeoArrowType::LineString(_))) => kind,
-            _ => return Ok(self.clone()),
-        };
-        let mut fields: Vec<_> = self.schema.fields().iter().cloned().collect();
-        fields[index] = Arc::new(geometry::wkb_field(field));
-        let schema = Arc::new(Schema::new_with_metadata(fields, self.schema.metadata().clone()));
-        let mut batches = Vec::with_capacity(self.batches.len());
-        for batch in &self.batches {
-            let mut columns = batch.columns().to_vec();
-            columns[index] = Arc::new(geometry::to_wkb(columns[index].as_ref(), &kind)?);
-            batches.push(RecordBatch::try_new(schema.clone(), columns).map_err(|e| e.to_string())?);
-        }
-        Ok(Table {
-            schema,
-            batches,
-            geometry: self.geometry,
-        })
-    }
+/// One batch of nodes. The arrays and the attributes have one row for each node.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeBatch {
+    pub ids: UInt64Array,
+    pub points: PointArray,
+    pub attributes: RecordBatch,
 }
 
-/// The problems that stop a network from being strict.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NotStrict {
-    pub problems: Vec<String>,
+/// One batch of edges. The arrays and the attributes have one row for each edge.
+#[derive(Debug, Clone)]
+pub(crate) struct EdgeBatch {
+    pub ids: UInt64Array,
+    pub from: UInt64Array,
+    pub to: UInt64Array,
+    pub lines: LineStringArray,
+    pub attributes: RecordBatch,
 }
-
-impl fmt::Display for NotStrict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the network is not strict:")?;
-        for problem in &self.problems {
-            write!(f, "\n- {problem}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for NotStrict {}
-
-/// The problems that stop a table of lines from becoming a network.
-#[derive(Debug, Clone, PartialEq)]
-pub struct InvalidLines {
-    pub problems: Vec<String>,
-}
-
-impl fmt::Display for InvalidLines {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the lines cannot form a network:")?;
-        for problem in &self.problems {
-            write!(f, "\n- {problem}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for InvalidLines {}
-
-/// Why an operation on a network was refused.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Refused(pub String);
-
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl std::error::Error for Refused {}
 
 /// A network of nodes and edges. It is immutable, and cheap to clone.
 ///
-/// A network is loose when it is created: the tables are stored as given and
-/// nothing is checked. A strict network satisfies these invariants:
+/// A network always satisfies these invariants:
 ///
 /// - Node `id` values are unique, and edge `id` values are unique. They are
 ///   unsigned 64-bit integers.
@@ -173,121 +59,165 @@ impl std::error::Error for Refused {}
 /// - Each node is a point. Each edge is a line that starts exactly at the
 ///   point of its `from_id` node and ends exactly at the point of its `to_id`
 ///   node.
-/// - Coordinates are finite XY values.
-/// - Both tables have the same coordinate reference system.
+/// - Coordinates are finite. Every row of a table has the same dimensions:
+///   XY, and optionally Z, M or both. Nodes and edges both have Z, or
+///   neither does.
+/// - Nodes and edges have the same coordinate reference system.
+///
+/// The topology and geometry are held beside the attributes, which are every
+/// other column of the tables the network was made from.
 #[derive(Debug, Clone)]
 pub struct Network {
-    nodes: Table,
-    edges: Table,
-    strict: bool,
+    pub(crate) node_layout: Layout,
+    pub(crate) nodes: Vec<NodeBatch>,
+    pub(crate) edge_layout: Layout,
+    pub(crate) edges: Vec<EdgeBatch>,
+}
+
+/// The attributes of a batch: its columns other than those at `skip`.
+pub(crate) fn attributes_of(batch: &RecordBatch, skip: &[usize]) -> RecordBatch {
+    let kept: Vec<usize> = (0..batch.num_columns())
+        .filter(|index| !skip.contains(index))
+        .collect();
+    batch.project(&kept).expect("the columns are those of the batch")
+}
+
+/// A batch of attributes with no rows.
+pub(crate) fn no_attributes(schema: &SchemaRef) -> RecordBatch {
+    RecordBatch::new_empty(schema.clone())
+}
+
+fn unsigned(name: &str) -> Arc<Field> {
+    Arc::new(Field::new(name, DataType::UInt64, false))
+}
+
+/// Put a table together: the topology columns, then the attributes, then the geometry.
+fn assemble(
+    layout: &Layout,
+    topology: &[&str],
+    geometry: Field,
+    batches: impl Iterator<Item = (Vec<ArrayRef>, RecordBatch, ArrayRef)>,
+) -> Table {
+    let mut fields: Vec<Arc<Field>> = topology.iter().map(|name| unsigned(name)).collect();
+    fields.extend(layout.attributes.fields().iter().cloned());
+    fields.push(Arc::new(geometry));
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        layout.attributes.metadata().clone(),
+    ));
+    let batches = batches
+        .map(|(mut columns, attributes, geometry)| {
+            let rows = geometry.len();
+            columns.extend(attributes.columns().iter().cloned());
+            columns.push(geometry);
+            let options = RecordBatchOptions::new().with_row_count(Some(rows));
+            RecordBatch::try_new_with_options(schema.clone(), columns, &options)
+                .expect("the columns of a batch have one length")
+        })
+        .collect();
+    Table::from_parts(schema, batches)
 }
 
 impl Network {
-    /// A loose network that stores the tables as given.
-    pub fn new(nodes: Table, edges: Table) -> Self {
-        Self {
-            nodes,
-            edges,
-            strict: false,
-        }
+    /// Check that tables of nodes and edges form a network, and return it,
+    /// or every problem found.
+    ///
+    /// The tables have the topology columns `id`, and for edges `from_id`
+    /// and `to_id`, as unsigned 64-bit integers, and a geometry column marked
+    /// with a GeoArrow extension name. Every other column is an attribute.
+    /// No value changes.
+    pub fn from_tables(nodes: &Table, edges: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the network is not strict");
+        strict::check(nodes, edges, &mut problems).ok_or_else(|| problems.sorted())
     }
 
-    /// A strict network with one edge for each line, in the order given.
+    /// A network with one edge for each line, in the order given.
     ///
     /// A node is made at each place where a line starts or ends. Lines join
     /// where those places are exactly equal. Nothing else joins them: lines
-    /// that cross, or that meet at a vertex along the way, stay apart.
+    /// that cross, or that meet at a vertex along the way, stay apart. A
+    /// place is X and Y, and Z if the lines have it.
     ///
     /// The `id` of an edge is the row number of its line. Node `id` values
     /// are unique, and are the same whenever the same lines are given, but
-    /// their order is not otherwise defined. Every column of the lines is
-    /// kept on the edges. The nodes have the geometry column name and
-    /// coordinate reference system of the lines.
+    /// their order is not otherwise defined. Every column of the lines other
+    /// than the geometry is an attribute of the edges. The nodes have the
+    /// geometry column name and coordinate reference system of the lines.
     ///
     /// No coordinate changes. The lines are refused, with every problem
-    /// found, if a row is not a line of at least two vertices with finite XY
-    /// coordinates, or if a column is already named `id`, `from_id` or
-    /// `to_id`. [`Network::line_problems`] gives the row of each problem.
-    pub fn from_lines(lines: &Table) -> Result<Network, InvalidLines> {
-        let mut report = Report::summary();
-        match construct::from_lines(lines, &mut report) {
-            Some((nodes, edges)) => Ok(Network {
-                nodes,
-                edges,
-                strict: true,
-            }),
-            None => Err(InvalidLines {
-                problems: report.messages(),
-            }),
-        }
+    /// found, if a row is not a line of at least two vertices with finite
+    /// coordinates, if rows differ in their dimensions, or if a column is
+    /// already named `id`, `from_id` or `to_id`.
+    pub fn from_lines(lines: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the lines cannot form a network");
+        construct::from_lines(lines, &mut problems).ok_or_else(|| problems.sorted())
     }
 
-    /// Every problem that stops [`Network::from_lines`] from taking these
-    /// lines, as a table.
-    ///
-    /// The table has a row for each problem, with the columns `table`, which
-    /// is always `lines`, `row`, the number of the row of the lines, and
-    /// `problem`. A problem with the whole table has a null `row`. The table
-    /// is empty if the lines can form a network.
-    pub fn line_problems(lines: &Table) -> Table {
-        let mut report = Report::every_row();
-        construct::from_lines(lines, &mut report);
-        report.table()
+    pub fn num_nodes(&self) -> usize {
+        self.nodes.iter().map(|batch| batch.ids.len()).sum()
     }
 
-    pub fn nodes(&self) -> &Table {
-        &self.nodes
+    pub fn num_edges(&self) -> usize {
+        self.edges.iter().map(|batch| batch.ids.len()).sum()
     }
 
-    pub fn edges(&self) -> &Table {
-        &self.edges
+    /// The name of the geometry column of the nodes.
+    pub fn nodes_geometry(&self) -> &str {
+        &self.node_layout.geometry
     }
 
-    pub fn is_strict(&self) -> bool {
-        self.strict
+    /// The name of the geometry column of the edges.
+    pub fn edges_geometry(&self) -> &str {
+        &self.edge_layout.geometry
     }
 
-    /// A loose network with these nodes and the edges of this network.
-    pub fn with_nodes(&self, nodes: Table) -> Self {
-        Self::new(nodes, self.edges.clone())
-    }
-
-    /// A loose network with these edges and the nodes of this network.
-    pub fn with_edges(&self, edges: Table) -> Self {
-        Self::new(self.nodes.clone(), edges)
-    }
-
-    /// Check the invariants and return a strict network with the same nodes
-    /// and edges, or every problem found.
-    ///
-    /// No value changes. The geometry columns of the strict network are
-    /// GeoArrow points and lines with interleaved XY coordinates, whatever
-    /// their encoding was.
-    pub fn to_strict(&self) -> Result<Network, NotStrict> {
-        if self.strict {
-            return Ok(self.clone());
-        }
-        let mut report = Report::summary();
-        match strict::check(&self.nodes, &self.edges, &mut report) {
-            Some((nodes, edges)) => Ok(Network {
-                nodes,
-                edges,
-                strict: true,
-            }),
-            None => Err(NotStrict {
-                problems: report.messages(),
-            }),
-        }
-    }
-
-    fn needs_strict(&self, operation: &str) -> Result<(), Refused> {
-        if self.strict {
-            Ok(())
+    /// The nodes as a table: `id`, then the attributes, then the geometry.
+    /// The geometry is GeoArrow points, or WKB if `wkb` is set.
+    pub fn nodes(&self, wkb: bool) -> Result<Table, String> {
+        let layout = &self.node_layout;
+        let field = if wkb {
+            geometry::wkb_field(&layout.geometry, layout.metadata.clone())
         } else {
-            Err(Refused(format!(
-                "{operation} needs a strict network: check this one with to_strict, or construct one from lines"
-            )))
+            geometry::point_field(&layout.geometry, layout.dimension, layout.metadata.clone())
+        };
+        let mut batches = Vec::with_capacity(self.nodes.len());
+        for batch in &self.nodes {
+            let points: ArrayRef = if wkb {
+                Arc::new(geometry::points_to_wkb(&batch.points)?)
+            } else {
+                batch.points.to_array_ref()
+            };
+            let ids: ArrayRef = Arc::new(batch.ids.clone());
+            batches.push((vec![ids], batch.attributes.clone(), points));
         }
+        Ok(assemble(layout, &[ID], field, batches.into_iter()))
+    }
+
+    /// The edges as a table: `id`, `from_id` and `to_id`, then the
+    /// attributes, then the geometry. The geometry is GeoArrow lines, or WKB
+    /// if `wkb` is set.
+    pub fn edges(&self, wkb: bool) -> Result<Table, String> {
+        let layout = &self.edge_layout;
+        let field = if wkb {
+            geometry::wkb_field(&layout.geometry, layout.metadata.clone())
+        } else {
+            geometry::line_field(&layout.geometry, layout.dimension, layout.metadata.clone())
+        };
+        let mut batches = Vec::with_capacity(self.edges.len());
+        for batch in &self.edges {
+            let lines: ArrayRef = if wkb {
+                Arc::new(geometry::lines_to_wkb(&batch.lines)?)
+            } else {
+                batch.lines.to_array_ref()
+            };
+            let topology: Vec<ArrayRef> = vec![
+                Arc::new(batch.ids.clone()),
+                Arc::new(batch.from.clone()),
+                Arc::new(batch.to.clone()),
+            ];
+            batches.push((topology, batch.attributes.clone(), lines));
+        }
+        Ok(assemble(layout, &[ID, FROM, TO], field, batches.into_iter()))
     }
 
     /// Find the vertices along edges that are at the same place as a vertex
@@ -305,12 +235,12 @@ impl Network {
     /// coordinates `x`, `y` and, if the edges have it, `z`.
     ///
     /// The rows can be filtered and given to [`Network::split_edges_at_vertices`].
-    pub fn shared_vertices(&self) -> Result<Table, Refused> {
-        self.needs_strict("finding shared vertices")?;
-        Ok(split::shared_vertices(self))
+    pub fn shared_vertices(&self) -> Table {
+        split::shared_vertices(self)
     }
 
-    /// Split edges at the vertices listed in `splits`, and return the new network.
+    /// Split edges at the vertices listed in `splits`, and return the new
+    /// network, or every problem with the rows of `splits`.
     ///
     /// `splits` has the columns `edge`, the id of an edge, and `vertex`, the
     /// position of a vertex along its line that is not the first or the
@@ -327,40 +257,11 @@ impl Network {
     /// node.
     ///
     /// To trace a piece to the edge it was cut from, keep an identifier of
-    /// your own in a column of the edges: every piece has the columns of its
-    /// edge. The nodes and edges that are new are those whose ids the
+    /// your own in a column of the edges: every piece has the attributes of
+    /// its edge. The nodes and edges that are new are those whose ids the
     /// network did not have before.
-    pub fn split_edges_at_vertices(&self, splits: &Table) -> Result<Network, Refused> {
-        self.needs_strict("splitting edges")?;
-        let (nodes, edges) = split::split_at_vertices(self, splits).map_err(Refused)?;
-        Ok(Network {
-            nodes,
-            edges,
-            strict: true,
-        })
-    }
-
-    /// The problems that stop this network from being strict, one message
-    /// for each kind of problem. A strict network has none.
-    pub fn problems(&self) -> Vec<String> {
-        self.to_strict()
-            .err()
-            .map(|error| error.problems)
-            .unwrap_or_default()
-    }
-
-    /// Every problem that stops this network from being strict, as a table.
-    ///
-    /// The table has a row for each problem, with the columns `table`
-    /// (`nodes` or `edges`), `row`, the number of the row in that table, and
-    /// `problem`. A problem with a whole table has a null `row`, and a
-    /// problem with the network has a null `table` as well. A strict network
-    /// gives an empty table.
-    pub fn problem_rows(&self) -> Table {
-        let mut report = Report::every_row();
-        if !self.strict {
-            strict::check(&self.nodes, &self.edges, &mut report);
-        }
-        report.table()
+    pub fn split_edges_at_vertices(&self, splits: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the splits cannot be applied");
+        split::split_at_vertices(self, splits, &mut problems).ok_or_else(|| problems.sorted())
     }
 }
