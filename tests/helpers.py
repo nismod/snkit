@@ -1,5 +1,7 @@
 """Shared strategies and checks for the tests."""
 
+import struct
+
 import pandas
 import pyarrow as pa
 import shapely
@@ -47,3 +49,37 @@ def assert_same_frame(found, expected):
     assert_frame_equal(
         pandas.DataFrame(found.drop(columns=geometry)), pandas.DataFrame(expected.drop(columns=geometry))
     )
+
+
+DIMENSIONS = ["XY", "XYZ", "XYM", "XYZM"]
+
+
+def line_wkb(vertices, dimensions):
+    """ISO WKB for a line, so that Z and M are exactly the numbers given."""
+    code = 2 + 1000 * ("Z" in dimensions) + 2000 * ("M" in dimensions)
+    numbers = [number for vertex in vertices for number in vertex]
+    return struct.pack(f"<BII{len(numbers)}d", 1, code, len(vertices), *numbers)
+
+
+def wkb_table(shapes, crs=None, **columns):
+    """An Arrow table with a WKB geometry column that is marked as geometry."""
+    import json
+
+    metadata = {
+        "ARROW:extension:name": "geoarrow.wkb",
+        "ARROW:extension:metadata": json.dumps({} if crs is None else {"crs": crs}),
+    }
+    geometry = pa.field("geometry", pa.binary()).with_metadata(metadata)
+    table = pa.table(columns) if columns else pa.table({})
+    return pa.table(
+        [*table.columns, pa.array(shapes, pa.binary())],
+        schema=pa.schema([*table.schema, geometry]),
+    )
+
+
+def all_coordinates(geometries):
+    """Every number of every vertex, with Z and M where the geometry has them, by geometry."""
+    return [
+        shapely.get_coordinates(geometry, include_z=geometry.has_z, include_m=geometry.has_m).tolist()
+        for geometry in geometries
+    ]

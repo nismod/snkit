@@ -160,8 +160,8 @@ def polygon_edge(nodes, edges):
     edges.loc[0, "geometry"] = Polygon([(0, 0), (1, 0), (1, 1)])
 
 
-def z_coordinate(nodes, edges):
-    nodes.loc[0, "geometry"] = Point(nodes.geometry[0].x, nodes.geometry[0].y, 5.0)
+def z_on_one_node(nodes, edges):
+    nodes.loc[1, "geometry"] = Point(nodes.geometry[1].x, nodes.geometry[1].y, 5.0)
 
 
 def null_edge_id(nodes, edges):
@@ -183,7 +183,7 @@ BREAKS = [
     (null_edge, (1, 1), "edges: 1 row with a null geometry (0)"),
     (multipoint_node, (1, 0), "nodes: 1 row with a multipoint where a point is needed (0)"),
     (polygon_edge, (1, 1), "edges: 1 row with a polygon where a line is needed (0)"),
-    (z_coordinate, (1, 0), "nodes: 1 row with Z or M coordinates (0)"),
+    (z_on_one_node, (2, 0), "nodes: 1 row with XYZ coordinates where the first row has XY (1)"),
     (null_edge_id, (1, 1), "edges: 1 row with a null id (0)"),
 ]
 

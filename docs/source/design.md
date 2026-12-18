@@ -71,11 +71,13 @@ A strict network satisfies these invariants:
 - Every edge names two existing nodes.
 - Each edge is a line that starts and ends exactly at the coordinates of its
   nodes.
-- Coordinates are finite XY values.
+- Coordinates are finite. Every row of a table has the same dimensions: XY,
+  and optionally Z, M or both.
+- Nodes and edges both have Z, or neither does.
 - Both tables share one coordinate reference system (CRS).
 
 IDs are in columns named `id`, `from_id` and `to_id`. A strict network holds
-its geometry as GeoArrow points and lines with interleaved XY coordinates.
+its geometry as GeoArrow points and lines with interleaved coordinates.
 Checking a network may therefore change how geometry is encoded, but it
 changes no coordinate and no other value. A network is refused, with a list
 of every problem found, if making it strict would need any value to change.
@@ -145,6 +147,18 @@ coordinates.
 Edges that cross the antimeridian and data near the poles are handled robustly
 on the sphere or ellipsoid when in geographic coordinates, with correct nearest-
 and distance- measures. (In a projected CRS, we work on the projected plane.)
+
+Z is data. Where a table has Z it is part of where each vertex is: lines join
+only where X, Y and Z are all equal, a line meets its nodes in Z as well, and
+nodes carry Z. If Z is not meaningful, the caller removes it with
+`snkit.network.drop_zm`. A table where only some rows have Z is refused. An
+option to match on X and Y alone, for data with Z partly missing, can be
+added when a dataset needs it.
+
+M is a measure along a line. It is kept on the vertices of edges and never
+says where anything is: it neither joins lines nor keeps them apart, and
+nodes do not carry it. An operation that makes a new vertex, such as a split
+or an intersection, interpolates Z and M for it as recent versions of GEOS do.
 
 A zero-length edge is valid. When an operation creates one junction at a
 point, a zero-length edge at that point attaches to the single node and

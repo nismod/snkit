@@ -131,6 +131,21 @@ def read_parquet(path: Path, **kwargs: Any) -> Tuple[pa.Table, Optional[str]]:
     return table.replace_schema_metadata(metadata), primary if primary in table.schema.names else None
 
 
+def _geometry_types(core: _core.Network, which: Which) -> list[str]:
+    """The type of geometry in a table of a strict network, as GeoParquet names it.
+
+    GeoParquet has names for geometry with Z and none for geometry with M, so
+    a table with M gives an empty list, which means the types are not stated.
+    """
+    held = getattr(core, which)()
+    field = pa.table(Stream(held)).schema.field(getattr(core, f"{which}_geometry"))
+    point = field.type.value_type if pa.types.is_list(field.type) else field.type
+    dimensions = point.value_field.name
+    if "m" in dimensions:
+        return []
+    return [STRICT_TYPES[which] + (" Z" if "z" in dimensions else "")]
+
+
 def _projjson(crs: Any) -> Optional[Dict[str, Any]]:
     if crs is None or isinstance(crs, dict):
         return crs
@@ -154,7 +169,7 @@ def write_parquet(core: _core.Network, which: Which, path: Path, **kwargs: Any) 
         if _extension(field) != WKB:
             continue
         crs = json.loads(field.metadata.get(EXTENSION_METADATA, b"{}")).get("crs")
-        types = [STRICT_TYPES[which]] if core.is_strict and field.name == name else []
+        types = _geometry_types(core, which) if core.is_strict and field.name == name else []
         columns[field.name] = {"encoding": "WKB", "geometry_types": types, "crs": _projjson(crs)}
         table = table.set_column(index, field.remove_metadata(), table.column(index))
     if columns:

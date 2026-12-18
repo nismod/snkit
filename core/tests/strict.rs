@@ -315,3 +315,68 @@ fn a_network_can_replace_one_table() {
     );
     assert_eq!(strict.with_edges(Table::empty()).nodes().num_rows(), 3);
 }
+
+/// ISO WKB with Z: `code` is 1001 for a point and 1002 for a line.
+fn wkb_with_z(code: u32, numbers: &[f64]) -> Option<Vec<u8>> {
+    let mut bytes = vec![1];
+    bytes.extend(code.to_le_bytes());
+    if code % 1000 == 2 {
+        bytes.extend(((numbers.len() / 3) as u32).to_le_bytes());
+    }
+    bytes.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+    Some(bytes)
+}
+
+/// The valid network with a Z on every vertex. Nodes 7 and 9 are one above the other.
+fn valid_with_z() -> Parts {
+    let mut parts = valid();
+    parts.points = vec![
+        wkb_with_z(1001, &[0.0, 0.0, 1.0]),
+        wkb_with_z(1001, &[2.0, 1.0, 3.0]),
+        wkb_with_z(1001, &[0.0, 0.0, 9.0]),
+    ];
+    parts.lines = vec![
+        wkb_with_z(1002, &[0.0, 0.0, 1.0, 1.0, 5.0, 2.0, 2.0, 1.0, 3.0]),
+        wkb_with_z(1002, &[0.0, 0.0, 9.0, 0.0, 0.0, 9.0]),
+        wkb_with_z(1002, &[2.0, 1.0, 3.0, 0.0, 0.0, 1.0]),
+    ];
+    parts
+}
+
+#[test]
+fn z_is_part_of_where_a_node_is() {
+    let strict = network(&valid_with_z()).to_strict().unwrap();
+    let field = strict.nodes().schema().field(strict.nodes().geometry().unwrap());
+    assert_eq!(
+        geometry::strict_dimensions(field),
+        Some(geometry::Dimensions::Xyz)
+    );
+    let written = strict.edges().with_wkb_geometry().unwrap();
+    let given = network(&valid_with_z());
+    assert_eq!(
+        given.edges().batches()[0].column(3).to_data(),
+        written.batches()[0].column(3).to_data()
+    );
+
+    // a line that ends below its node does not end at it
+    let mut parts = valid_with_z();
+    parts.lines[2] = wkb_with_z(1002, &[2.0, 1.0, 3.0, 0.0, 0.0, 0.5]);
+    assert_eq!(
+        network(&parts).problems(),
+        ["edges: 1 row with a line that does not end at the point of its to_id node (2)"]
+    );
+
+    // nodes and edges both have Z, or neither
+    let mut parts = valid_with_z();
+    parts.points = valid().points;
+    assert_eq!(
+        network(&parts).problems(),
+        ["nodes have XY coordinates and edges have XYZ: both need Z, or neither"]
+    );
+    let mut parts = valid_with_z();
+    parts.points[1] = Some(wkb_point([2.0, 1.0]));
+    assert_eq!(
+        network(&parts).problems(),
+        ["nodes: 1 row with XY coordinates where the first row has XYZ (1)"]
+    );
+}

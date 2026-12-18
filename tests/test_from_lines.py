@@ -118,10 +118,6 @@ def point(lines):
     lines.loc[0, "geometry"] = Point(0, 0)
 
 
-def z_coordinate(lines):
-    lines.loc[0, "geometry"] = LineString([(0, 0, 1), (1, 1, 1)])
-
-
 def infinite_coordinate(lines):
     lines.loc[0, "geometry"] = LineString([(0, 0), (np.inf, 1)])
 
@@ -132,7 +128,6 @@ REFUSED = [
     (multipart_line, "lines: 1 row with a multiline where a line is needed (0)"),
     (polygon, "lines: 1 row with a polygon where a line is needed (0)"),
     (point, "lines: 1 row with a point where a line is needed (0)"),
-    (z_coordinate, "lines: 1 row with Z or M coordinates (0)"),
     (infinite_coordinate, "lines: 1 row with a coordinate that is not finite (0)"),
 ]
 

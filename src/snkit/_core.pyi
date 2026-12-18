@@ -4,6 +4,8 @@ from typing import Any, Optional
 
 __version__: str
 
+def without_dimensions(table: Any, geometry: Optional[str] = None, z: bool = True, m: bool = True) -> Any: ...
+
 class Network:
     def __new__(
         cls,

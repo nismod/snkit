@@ -181,7 +181,11 @@ class Network:
         - Each node is a point. Each edge is a line that starts exactly at the
           point of its ``from_id`` node and ends exactly at the point of its
           ``to_id`` node.
-        - Coordinates are finite XY values.
+        - Coordinates are finite. Every row of a table has the same
+          dimensions: XY, and optionally Z, M or both.
+        - Z is part of where a point is, so nodes and edges both have Z or
+          neither does, and a line meets its nodes in Z as well. M is a
+          measure that is kept and never compared.
         - Nodes and edges have the same coordinate reference system.
 
         No value changes. A strict network holds its geometry as GeoArrow
@@ -326,14 +330,20 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
     given, but their order is not otherwise defined. Every column of the
     lines is kept on the edges.
 
+    If the lines have Z, it is part of each place: ends with the same X and Y
+    and a different Z do not join, and the nodes have Z. If Z is not
+    meaningful, remove it first with `drop_zm`. If the lines have M, it is
+    kept on the edges, and it neither joins lines nor keeps them apart.
+
     No coordinate changes, and no line is dropped or split.
 
     Parameters
     ----------
     lines : geopandas.GeoDataFrame, geopandas.GeoSeries or Arrow table
-        Every row must be a line of at least two vertices with finite XY
-        coordinates. A line may be closed or have no length. No column may
-        be named ``id``, ``from_id`` or ``to_id``.
+        Every row must be a line of at least two vertices with finite
+        coordinates, and all rows must have the same dimensions. A line may
+        be closed or have no length. No column may be named ``id``,
+        ``from_id`` or ``to_id``.
     geometry : str, optional
         The name of the geometry column of an Arrow table. It is needed only
         when that column has no GeoArrow extension name and is not named
@@ -403,6 +413,38 @@ def line_problems(lines: Any, geometry: Optional[str] = None) -> Any:
     """
     table, active_geometry = _arrow.to_arrow(lines)
     return _arrow.from_stream(_core.Network.line_problems(table, geometry or active_geometry))
+
+
+def drop_zm(table: Any, z: bool = True, m: bool = True, geometry: Optional[str] = None) -> Any:
+    """Remove Z, M or both from the geometry of a table, and return a ``pyarrow.Table``.
+
+    Use this before `from_lines` when Z is not meaningful, or is present on
+    only some rows. Every other column is returned as it is, and no row is
+    dropped. X and Y do not change.
+
+    Parameters
+    ----------
+    table : geopandas.GeoDataFrame, geopandas.GeoSeries or Arrow table
+        Geometry given as WKB, which is how a GeoDataFrame is passed, may be
+        of any type. Geometry given as GeoArrow must be points or lines.
+    z : bool, default True
+        Whether to remove Z.
+    m : bool, default True
+        Whether to remove M.
+    geometry : str, optional
+        The name of the geometry column, as for `from_lines`.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoSeries([LineString([(0, 0, 10), (1, 0, 12)]), LineString([(1, 0), (1, 1)])])
+    >>> line_problems(lines).to_pylist()
+    [{'table': 'lines', 'row': 1, 'problem': 'XY coordinates where the first row has XYZ'}]
+    >>> from_lines(drop_zm(lines))
+    <snkit.Network: 3 nodes, 2 edges, strict>
+    """
+    arrow, active_geometry = _arrow.to_arrow(table)
+    return _arrow.from_stream(_core.without_dimensions(arrow, geometry or active_geometry, z, m))
 
 
 def read_file(

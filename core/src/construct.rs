@@ -7,7 +7,7 @@ use arrow::array::{ArrayRef, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
-use crate::geometry::{self, Lines};
+use crate::geometry::{self, Dimensions, Lines};
 use crate::network::Table;
 use crate::report::Report;
 
@@ -15,10 +15,15 @@ const LINES: &str = "lines";
 /// The columns that hold the topology of a strict network.
 const TOPOLOGY: [&str; 3] = ["id", "from_id", "to_id"];
 
-/// A place as a key: nodes join where both coordinates are equal. Negative
-/// zero equals zero, so the two have one key.
-fn place(xy: &[f64]) -> [u64; 2] {
-    [(xy[0] + 0.0).to_bits(), (xy[1] + 0.0).to_bits()]
+/// A place as a key: nodes join where X and Y, and Z if the lines have it,
+/// are all equal. Negative zero equals zero, so the two have one key.
+fn place(place: &[f64]) -> [u64; 3] {
+    let bits = |number: f64| (number + 0.0).to_bits();
+    [
+        bits(place[0]),
+        bits(place[1]),
+        place.get(2).map_or(0, |&z| bits(z)),
+    ]
 }
 
 fn unsigned(name: &str) -> Field {
@@ -51,11 +56,12 @@ pub(crate) fn from_lines(lines: &Table, report: &mut Report) -> Option<(Table, T
     // every row must be a line of finite coordinates
     let encoding = geometry::encoding(geometry_field);
     let mut read: Vec<Lines> = Vec::with_capacity(lines.batches().len());
+    let mut dimensions = None;
     let mut base = 0;
     for batch in lines.batches() {
         let column = batch.column(index).as_ref();
         let found = match &encoding {
-            Some(encoding) => geometry::read_lines(column, encoding, |row, flaw| {
+            Some(encoding) => geometry::read_lines(column, encoding, dimensions, |row, flaw| {
                 report.row(LINES, &flaw.describe("line"), (base + row) as u64)
             }),
             None => Err(format!("geometry column has type {}", column.data_type())),
@@ -68,6 +74,7 @@ pub(crate) fn from_lines(lines: &Table, report: &mut Report) -> Option<(Table, T
                     }
                 }
                 base += found.ok.len();
+                dimensions = dimensions.or(found.dimensions);
                 read.push(found);
             }
             Err(message) => {
@@ -80,20 +87,23 @@ pub(crate) fn from_lines(lines: &Table, report: &mut Report) -> Option<(Table, T
         return None;
     }
 
-    // one node for each place where a line starts or ends
-    let mut node_of: HashMap<[u64; 2], u64> = HashMap::new();
-    let mut node_xy: Vec<f64> = Vec::new();
-    let mut node_at = |xy: &[f64]| -> u64 {
-        *node_of.entry(place(xy)).or_insert_with(|| {
-            node_xy.extend_from_slice(xy);
-            (node_xy.len() / 2 - 1) as u64
+    // one node for each place where a line starts or ends: the places have Z if the lines do, and never M
+    let dimensions = dimensions.unwrap_or(Dimensions::Xy);
+    let (size, place_size) = (dimensions.size(), dimensions.place_size());
+    let mut node_of: HashMap<[u64; 3], u64> = HashMap::new();
+    let mut node_coords: Vec<f64> = Vec::new();
+    let mut node_at = |vertex: &[f64]| -> u64 {
+        let at = &vertex[..place_size];
+        *node_of.entry(place(at)).or_insert_with(|| {
+            node_coords.extend_from_slice(at);
+            (node_coords.len() / place_size - 1) as u64
         })
     };
 
     let mut edge_fields = TOPOLOGY.map(|name| Arc::new(unsigned(name))).to_vec();
     edge_fields.extend(lines.schema().fields().iter().cloned());
     let geometry_index = TOPOLOGY.len() + index;
-    edge_fields[geometry_index] = Arc::new(geometry::line_field(geometry_field));
+    edge_fields[geometry_index] = Arc::new(geometry::line_field(geometry_field, dimensions));
     let edge_schema = Arc::new(Schema::new_with_metadata(
         edge_fields,
         lines.schema().metadata().clone(),
@@ -105,9 +115,9 @@ pub(crate) fn from_lines(lines: &Table, report: &mut Report) -> Option<(Table, T
         let rows = found.ok.len();
         let (mut from, mut to) = (Vec::with_capacity(rows), Vec::with_capacity(rows));
         for row in 0..rows {
-            let xy = found.line(row);
-            from.push(node_at(&xy[..2]));
-            to.push(node_at(&xy[xy.len() - 2..]));
+            let coords = found.line(row);
+            from.push(node_at(&coords[..size]));
+            to.push(node_at(&coords[coords.len() - size..]));
         }
         let ids = UInt64Array::from_iter_values(next_id..next_id + rows as u64);
         next_id += rows as u64;
@@ -117,20 +127,20 @@ pub(crate) fn from_lines(lines: &Table, report: &mut Report) -> Option<(Table, T
             Arc::new(UInt64Array::from(to)),
         ];
         columns.extend(batch.columns().iter().cloned());
-        columns[geometry_index] = geometry::line_array(found.xy, found.offsets);
+        columns[geometry_index] = geometry::line_array(found.coords, found.offsets, dimensions);
         let batch = RecordBatch::try_new(edge_schema.clone(), columns);
         batches.push(batch.expect("the columns have the length of the lines"));
     }
     let edges = Table::from_parts(edge_schema, batches, Some(geometry_index));
 
-    let count = (node_xy.len() / 2) as u64;
+    let count = (node_coords.len() / place_size) as u64;
     let node_schema = Arc::new(Schema::new(vec![
         unsigned("id"),
-        geometry::point_field(geometry_field),
+        geometry::point_field(geometry_field, dimensions.place()),
     ]));
     let columns: Vec<ArrayRef> = vec![
         Arc::new(UInt64Array::from_iter_values(0..count)),
-        geometry::point_array(node_xy),
+        geometry::point_array(node_coords, dimensions.place()),
     ];
     let batch = RecordBatch::try_new(node_schema.clone(), columns);
     let nodes = Table::from_parts(node_schema, vec![batch.expect("one id for each point")], Some(1));

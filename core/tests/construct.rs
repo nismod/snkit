@@ -402,3 +402,106 @@ fn a_network_lists_every_row_that_stops_it_being_strict() {
     });
     assert!(unknown_ends.count() > 5);
 }
+
+/// ISO WKB for a line: `code` is 1002 with Z, 2002 with M and 3002 with both.
+fn wkb_line_with(code: u32, size: usize, numbers: &[f64]) -> Option<Vec<u8>> {
+    let mut bytes = vec![1];
+    bytes.extend(code.to_le_bytes());
+    bytes.extend(((numbers.len() / size) as u32).to_le_bytes());
+    bytes.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+    Some(bytes)
+}
+
+fn dimensions_of(table: &Table) -> Option<geometry::Dimensions> {
+    geometry::strict_dimensions(table.schema().field(table.geometry().unwrap()))
+}
+
+#[test]
+fn lines_with_z_join_where_z_is_equal_too() {
+    let shapes = vec![
+        wkb_line_with(1002, 3, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+        // starts where the first ends
+        wkb_line_with(1002, 3, &[1.0, 0.0, 0.0, 2.0, 0.0, 5.0]),
+        // starts above that place
+        wkb_line_with(1002, 3, &[1.0, 0.0, 7.0, 3.0, 3.0, 7.0]),
+    ];
+    let network = Network::from_lines(&lines(shapes, 2)).unwrap();
+    let (from, to) = (
+        unsigned(network.edges(), "from_id"),
+        unsigned(network.edges(), "to_id"),
+    );
+    assert_eq!(to[0], from[1]);
+    assert_ne!(to[0], from[2]);
+    assert_eq!(network.nodes().num_rows(), 5);
+    assert_eq!(dimensions_of(network.nodes()), Some(geometry::Dimensions::Xyz));
+    assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xyz));
+    assert_eq!(
+        Network::new(network.nodes().clone(), network.edges().clone()).problems(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn m_is_kept_on_edges_and_does_not_keep_lines_apart() {
+    // two lines meet at (1, 0, 4), where one has the measure 10 and the other 0
+    let first = [0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 4.0, 10.0];
+    let second = [1.0, 0.0, 4.0, 0.0, 1.0, 1.0, 4.0, 3.5];
+    let given = lines(
+        vec![wkb_line_with(3002, 4, &first), wkb_line_with(3002, 4, &second)],
+        8,
+    );
+    let network = Network::from_lines(&given).unwrap();
+    assert_eq!(
+        unsigned(network.edges(), "to_id")[0],
+        unsigned(network.edges(), "from_id")[1]
+    );
+    assert_eq!(network.nodes().num_rows(), 3);
+    // nodes have Z and no M; edges keep every number
+    assert_eq!(dimensions_of(network.nodes()), Some(geometry::Dimensions::Xyz));
+    assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xyzm));
+    let written = network.edges().with_wkb_geometry().unwrap();
+    assert_eq!(
+        given.batches()[0].column(1).to_data(),
+        written.batches()[0].column(4).to_data()
+    );
+    assert_eq!(
+        Network::new(network.nodes().clone(), network.edges().clone()).problems(),
+        Vec::<String>::new()
+    );
+
+    // with M alone, lines join on X and Y
+    let flat = vec![
+        wkb_line_with(2002, 3, &[0.0, 0.0, 0.0, 1.0, 0.0, 10.0]),
+        wkb_line_with(2002, 3, &[1.0, 0.0, 0.0, 1.0, 1.0, 3.5]),
+    ];
+    let network = Network::from_lines(&lines(flat, 8)).unwrap();
+    assert_eq!(network.nodes().num_rows(), 3);
+    assert_eq!(dimensions_of(network.nodes()), Some(geometry::Dimensions::Xy));
+    assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xym));
+}
+
+#[test]
+fn lines_of_mixed_dimensions_are_refused() {
+    let shapes = vec![
+        wkb_line(&[0.0, 0.0, 1.0, 0.0]),
+        wkb_line_with(1002, 3, &[1.0, 0.0, 0.0, 2.0, 0.0, 5.0]),
+        wkb_line_with(1002, 3, &[1.0, 0.0, f64::NAN, 2.0, 0.0, 5.0]),
+    ];
+    let error = Network::from_lines(&lines(shapes.clone(), 2)).unwrap_err();
+    assert_eq!(
+        error.problems,
+        ["lines: 2 rows with XYZ coordinates where the first row has XY (1, 2)"]
+    );
+    // a Z that is not a number is refused like any other coordinate
+    let error = Network::from_lines(&lines(shapes[1..].to_vec(), 2)).unwrap_err();
+    assert_eq!(
+        error.problems,
+        ["lines: 1 row with a coordinate that is not finite (1)"]
+    );
+
+    // without Z the same lines form a network
+    let flat = lines(shapes, 2).without_dimensions(true, true).unwrap();
+    let network = Network::from_lines(&flat).unwrap();
+    assert_eq!(dimensions_of(network.edges()), Some(geometry::Dimensions::Xy));
+    assert_eq!(network.nodes().num_rows(), 3);
+}
