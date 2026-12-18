@@ -140,6 +140,32 @@ impl PyNetwork {
         export(py, self.inner.edges(), wkb)
     }
 
+    /// The vertices along edges that are shared with other vertices, as an Arrow C stream capsule.
+    fn shared_vertices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py.detach(|| self.inner.shared_vertices());
+        stream(
+            py,
+            &table.map_err(|error| PyValueError::new_err(error.to_string()))?,
+        )
+    }
+
+    /// Split edges at the vertices listed. Returns the network and the lineage of its nodes and edges.
+    fn split_edges_at_vertices<'py>(
+        &self,
+        py: Python<'py>,
+        splits: &Bound<'py, PyAny>,
+    ) -> PyResult<(Self, Bound<'py, PyCapsule>, Bound<'py, PyCapsule>)> {
+        let splits = table_from(Some(splits), None)?;
+        let (inner, lineage) = py
+            .detach(|| self.inner.split_edges_at_vertices(&splits))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok((
+            Self { inner },
+            stream(py, &lineage.nodes)?,
+            stream(py, &lineage.edges)?,
+        ))
+    }
+
     /// Every problem that stops this network from being strict, as an Arrow C stream capsule.
     fn problem_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
         let table = py.detach(|| self.inner.problem_rows());

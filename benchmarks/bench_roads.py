@@ -1,17 +1,20 @@
-"""Time the construction of a network from lines.
+"""Time the steps of the roads pipeline.
 
-The time to get the lines into Arrow, the time of the operation and the time
-to convert the result are reported separately, with the peak memory of the
-process.
+The steps so far are to construct a network from lines, to find the vertices
+that edges share, and to split the edges there. The time to get the lines
+into Arrow, the time of each step and the time to convert the result are
+reported separately, with the peak memory of the process.
 
 Lines come from one of two sources:
 
-- ``--grid N`` makes a square grid of about ``2 * N * N`` road segments, each
-  with a bend, in a projected CRS. It needs no data.
+- ``--grid N`` makes a square grid of N by N blocks in a projected CRS. Each
+  street is drawn as lines five blocks long with a vertex at every corner, so
+  that streets share vertices where they cross, as roads in OpenStreetMap do.
+  It needs no data.
 - ``--lines PATH`` reads lines from a GeoParquet file, or from any file that
   GDAL reads, through GDAL's Arrow interface. For an OpenStreetMap extract::
 
-      python benchmarks/bench_from_lines.py --lines roads.osm.pbf --layer lines \\
+      python benchmarks/bench_roads.py --lines roads.osm.pbf --layer lines \\
           --where "highway IS NOT NULL"
 
 Run each configuration in a new process, so that peak memory is comparable.
@@ -29,7 +32,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import snkit
-from snkit.network import from_lines
+from snkit.network import from_lines, match_shared_vertices, split_edges_at_vertices
+
+
+STREET = 5  # how many blocks long each line of the grid is
 
 
 def grid(n):
@@ -37,20 +43,25 @@ def grid(n):
     import shapely
 
     step = 100.0
-    x, y = np.meshgrid(np.arange(n + 1) * step, np.arange(n + 1) * step)
-    corners = np.column_stack([x.ravel(), y.ravel()])
-    index = np.arange((n + 1) * (n + 1)).reshape(n + 1, n + 1)
-    east = np.column_stack([index[:, :-1].ravel(), index[:, 1:].ravel()])
-    north = np.column_stack([index[:-1, :].ravel(), index[1:, :].ravel()])
-    pairs = np.vstack([east, north])
-    start, end = corners[pairs[:, 0]], corners[pairs[:, 1]]
-    # a bend beside the midpoint, so that each line has three vertices
-    bend = (start + end) / 2 + np.random.default_rng(0).uniform(-10, 10, start.shape)
-    lines = shapely.linestrings(np.stack([start, bend, end], axis=1))
+    pieces = -(-n // STREET)
+    # the corners that each line passes, along its street: the last line of a street may be shorter
+    along = np.minimum(np.arange(pieces)[:, None] * STREET + np.arange(STREET + 1), n) * step
+    across = np.arange(n + 1) * step
+    east = np.stack(
+        [
+            np.broadcast_to(along, (n + 1, pieces, STREET + 1)),
+            np.broadcast_to(across[:, None, None], (n + 1, pieces, STREET + 1)),
+        ],
+        axis=-1,
+    )
+    north = east[..., ::-1]
+    coords = np.concatenate([east.reshape(-1, STREET + 1, 2), north.reshape(-1, STREET + 1, 2)])
+    lines = shapely.linestrings(coords)
+    count = len(lines)
     return pa.table(
         {
-            "highway": pa.array(np.where(np.arange(len(pairs)) % 7 == 0, "primary", "residential")),
-            "lanes": pa.array(np.arange(len(pairs)) % 3 + 1),
+            "highway": pa.array(np.where(np.arange(count) % 7 == 0, "primary", "residential")),
+            "lanes": pa.array(np.arange(count) % 3 + 1),
             "geometry": pa.array(shapely.to_wkb(lines), pa.binary()),
         }
     )
@@ -97,6 +108,9 @@ def main():
         lines, geometry = timed("read_lines_s", lambda: read(args.lines, args.layer, args.where))
 
     network = timed("from_lines_s", lambda: from_lines(lines, geometry=geometry))
+    joined_at_ends = (network.nodes_arrow.num_rows, network.edges_arrow.num_rows)
+    shared = timed("match_shared_vertices_s", lambda: match_shared_vertices(network))
+    network, _ = timed("split_edges_at_vertices_s", lambda: split_edges_at_vertices(network, shared))
     edges = timed("edges_to_arrow_s", lambda: network.edges_arrow)
     nodes = network.nodes_arrow
     if args.frames:
@@ -115,6 +129,8 @@ def main():
     report = {
         "source": f"grid {args.grid}" if args.grid else str(args.lines),
         "lines": lines.num_rows,
+        "nodes_from_lines": joined_at_ends[0],
+        "shared_vertices": shared.num_rows,
         "nodes": nodes.num_rows,
         "edges": edges.num_rows,
         **times,

@@ -8,7 +8,7 @@ use arrow::record_batch::RecordBatch;
 
 use crate::geometry::{self, Encoding};
 use crate::report::Report;
-use crate::{construct, strict};
+use crate::{construct, split, strict};
 
 /// An Arrow table: a schema and the record batches that hold its rows.
 ///
@@ -186,6 +186,34 @@ impl fmt::Display for InvalidLines {
 
 impl std::error::Error for InvalidLines {}
 
+/// Why an operation on a network was refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refused(pub String);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// How the nodes and edges of a result relate to those of the network it was made from.
+///
+/// Each table has the columns `id`, of a node or edge of the result, and
+/// `parent_id`, of the node or edge of the input that it came from. A
+/// feature that is new, with nothing it came from, has a null `parent_id`.
+/// A feature of the input that appears as a `parent_id` with another `id` was
+/// replaced by the features listed for it.
+///
+/// A feature that is not in the table is unchanged: it is in both networks
+/// with the same id.
+#[derive(Debug, Clone)]
+pub struct Lineage {
+    pub nodes: Table,
+    pub edges: Table,
+}
+
 /// A network of nodes and edges. It is immutable, and cheap to clone.
 ///
 /// A network is loose when it is created: the tables are stored as given and
@@ -302,6 +330,63 @@ impl Network {
                 problems: report.messages(),
             }),
         }
+    }
+
+    fn needs_strict(&self, operation: &str) -> Result<(), Refused> {
+        if self.strict {
+            Ok(())
+        } else {
+            Err(Refused(format!(
+                "{operation} needs a strict network: check this one with to_strict, or construct one from lines"
+            )))
+        }
+    }
+
+    /// Find the vertices along edges that are at the same place as a vertex
+    /// of another edge, or as another vertex of the same edge.
+    ///
+    /// These are where edges touch without being joined, as when lines that
+    /// share a vertex along the way are made into a network. Vertices that
+    /// follow one another at one place count as one. A place is X and Y, and
+    /// Z if the edges have it.
+    ///
+    /// The table has a row for each such vertex that is not at an end of its
+    /// edge: `edge`, the id of the edge; `vertex`, its position along the
+    /// line of the edge, from zero; `node`, the id of a node already at that
+    /// place, or null (the lowest id, if there are several); and the
+    /// coordinates `x`, `y` and, if the edges have it, `z`.
+    ///
+    /// The rows can be filtered and given to [`Network::split_edges_at_vertices`].
+    pub fn shared_vertices(&self) -> Result<Table, Refused> {
+        self.needs_strict("finding shared vertices")?;
+        Ok(split::shared_vertices(self))
+    }
+
+    /// Split edges at the vertices listed in `splits`, and return the new
+    /// network with its lineage.
+    ///
+    /// `splits` has the columns `edge`, the id of an edge, and `vertex`, the
+    /// position of a vertex along its line that is not the first or the
+    /// last. It may have a column `node`, the id of a node that is at that
+    /// vertex, to join the pieces there. Other columns are ignored. The rows
+    /// are applied as given: nothing is searched for.
+    ///
+    /// Each edge with a split is replaced by its pieces, in order along the
+    /// line. The pieces have new ids and the attributes of the edge, and
+    /// each keeps the vertices of its part of the line, so no coordinate
+    /// changes. An edge without a split, and every node, keeps its row and
+    /// id. Where a split names no node, a new node is made with no
+    /// attributes. Splits without a node that are at one place share one new
+    /// node.
+    pub fn split_edges_at_vertices(&self, splits: &Table) -> Result<(Network, Lineage), Refused> {
+        self.needs_strict("splitting edges")?;
+        let (nodes, edges, lineage) = split::split_at_vertices(self, splits).map_err(Refused)?;
+        let network = Network {
+            nodes,
+            edges,
+            strict: true,
+        };
+        Ok((network, lineage))
     }
 
     /// The problems that stop this network from being strict, one message

@@ -109,7 +109,8 @@ sequence of these functions with documented defaults.
 
 Every edit returns lineage. Each ID in the result maps to the input IDs it
 came from, or is marked as new. Each input ID is either mapped or marked as
-removed. Callers can compose the lineage of successive edits to trace a
+removed. Lineage lists only what changed: a node or edge that it does not
+list is in both networks with the same ID. Callers can compose the lineage of successive edits to trace a
 result back to its source.
 
 ### Attributes
@@ -265,6 +266,15 @@ caller renames such a column. Data that already has topology goes into a
 `snkit.network.line_problems` and `Network.problem_rows` return a table with
 a row for every problem, so that the caller can find the rows to fix or leave
 out.
+
+Step 2 is a matcher and an edit. `snkit.network.match_shared_vertices` lists
+each vertex along an edge that is at the same place as another vertex, with
+the edge, the position of the vertex along its line, the node already at that
+place if there is one, and the coordinates. `snkit.network.split_edges_at_vertices`
+splits the edges at the rows it is given. Pieces take new IDs and the
+attributes of their edge, and every other edge and node keeps its row and ID.
+Splits at one place share a node: the node named in the row, or else one new
+node.
 
 Steps 1 to 3 need no tolerance. Crossing search, overlap matching,
 simplification and linking nodes to the nearest edge serve other sources and
