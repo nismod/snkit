@@ -15,7 +15,7 @@ from hypothesis import strategies as st
 from shapely.geometry import LineString, MultiLineString, Point, Polygon
 
 import snkit
-from snkit.network import from_lines
+from snkit.network import from_lines, line_problems
 
 TOPOLOGY = ["id", "from_id", "to_id"]
 
@@ -62,27 +62,40 @@ def test_lines_join_exactly_where_their_ends_are_equal(lines, options):
     network = from_lines(to_arrow(lines, **options))
     nodes, edges = network.nodes, network.edges
 
-    # number the places where lines start and end as they are first met
-    starts, finishes = ends(lines)
-    number = {}
-    for start, finish in zip(starts, finishes):
-        number.setdefault(start, len(number))
-        number.setdefault(finish, len(number))
-
-    assert edges["from_id"].tolist() == [number[start] for start in starts]
-    assert edges["to_id"].tolist() == [number[finish] for finish in finishes]
-    # there is one node at each of those places and no other node
-    assert nodes["id"].tolist() == list(range(len(number)))
-    assert list(zip(nodes.geometry.x + 0.0, nodes.geometry.y + 0.0)) == list(number)
     assert list(nodes.columns) == ["id", "geometry"]
+    assert nodes["id"].is_unique
+    place = dict(zip(nodes["id"], zip(nodes.geometry.x + 0.0, nodes.geometry.y + 0.0)))
+    # each edge runs between the nodes at the places where its line starts and ends
+    starts, finishes = ends(lines)
+    assert [place[node] for node in edges["from_id"]] == starts
+    assert [place[node] for node in edges["to_id"]] == finishes
+    # there is one node at each of those places, and no other node
+    assert len(set(place.values())) == len(place)
+    assert set(place.values()) == {*starts, *finishes}
+
+
+@given(line_tables(), arrow_options())
+def test_the_same_lines_give_the_same_network(lines, options):
+    table = to_arrow(lines, **options)
+    one, other = from_lines(table), from_lines(table)
+    assert_same_frame(other.nodes, one.nodes)
+    assert_same_frame(other.edges, one.edges)
+
+
+def structure(network):
+    """The edges as the places they run between, which does not depend on how nodes are numbered."""
+    nodes = network.nodes
+    place = dict(zip(nodes["id"], zip(nodes.geometry.x + 0.0, nodes.geometry.y + 0.0)))
+    edges = network.edges
+    return [(place[a], place[b]) for a, b in zip(edges["from_id"], edges["to_id"])], sorted(place.values())
 
 
 @given(line_tables(), arrow_options())
 def test_the_network_does_not_depend_on_encoding_or_batches(lines, options):
     one = from_lines(lines)
     other = from_lines(to_arrow(lines, **options))
-    assert_same_frame(other.nodes, one.nodes)
-    assert_same_frame(other.edges, one.edges)
+    assert structure(other) == structure(one)
+    assert_same_frame(other.edges.drop(columns=TOPOLOGY), one.edges.drop(columns=TOPOLOGY))
 
 
 def null_line(lines):
@@ -128,9 +141,15 @@ REFUSED = [
 @given(lines=line_tables(min_lines=1), batch=st.integers(1, 4))
 def test_a_row_that_cannot_be_an_edge_is_refused(change, problem, lines, batch):
     change(lines)
+    table = to_arrow(lines, "WKB", batch)
     with pytest.raises(ValueError) as refused:
-        from_lines(to_arrow(lines, "WKB", batch))
+        from_lines(table)
     assert str(refused.value) == f"the lines cannot form a network:\n- {problem}"
+    # the table of problems names the row, and without that row the lines are taken
+    found = line_problems(table).to_pylist()
+    assert [(row["table"], row["row"]) for row in found] == [("lines", 0)]
+    assert f"with {found[0]['problem']}" in problem
+    assert from_lines(table.slice(1)).is_strict
 
 
 def test_a_junction_a_loop_and_a_line_of_no_length():
@@ -147,27 +166,26 @@ def test_a_junction_a_loop_and_a_line_of_no_length():
     )
     network = from_lines(lines)
     assert repr(network) == "<snkit.Network: 6 nodes, 5 edges, strict>"
-    edges = network.edges
+    runs_between, places = structure(network)
     # three lines meet at (1, 0); the ring starts and ends there
-    assert edges[["from_id", "to_id"]].values.tolist() == [[0, 1], [1, 2], [1, 1], [3, 3], [4, 5]]
-    # 'apart' crosses 'north' at (1, 2) and is not joined to it
-    assert network.nodes.geometry.tolist() == [
-        Point(0, 0),
-        Point(1, 0),
-        Point(1, 5),
-        Point(9, 9),
-        Point(1, 2),
-        Point(5, 2),
+    assert runs_between == [
+        ((0, 0), (1, 0)),
+        ((1, 0), (1, 5)),
+        ((1, 0), (1, 0)),
+        ((9, 9), (9, 9)),
+        ((1, 2), (5, 2)),
     ]
+    # 'apart' crosses 'north' at (1, 2) and is not joined to it
+    assert places == [(0, 0), (1, 0), (1, 2), (1, 5), (5, 2), (9, 9)]
     assert network.nodes.crs == "EPSG:27700"
-    assert_same_frame(edges.drop(columns=TOPOLOGY), lines)
+    assert_same_frame(network.edges.drop(columns=TOPOLOGY), lines)
 
 
 def test_a_vertex_along_the_way_does_not_join():
     through = LineString([(0, 0), (1, 0), (2, 0)])
     side = LineString([(1, 0), (1, 1)])
     network = from_lines(geopandas.GeoSeries([through, side]))
-    assert network.edges[["from_id", "to_id"]].values.tolist() == [[0, 1], [2, 3]]
+    assert structure(network)[0] == [((0, 0), (2, 0)), ((1, 0), (1, 1))]
     assert len(network.nodes) == 4
 
 
@@ -177,28 +195,58 @@ def test_ends_that_differ_in_the_last_bit_do_not_join():
     assert len(network.nodes) == 4
     # negative zero and zero are one place
     network = from_lines(geopandas.GeoSeries([LineString([(-0.0, 0.0), (1, 1)]), LineString([(0.0, -0.0), (2, 2)])]))
-    assert network.edges["from_id"].tolist() == [0, 0]
+    assert network.edges["from_id"].nunique() == 1 and len(network.nodes) == 3
 
 
-def test_columns_named_as_topology_are_kept_under_another_name():
+def test_lines_with_a_topology_column_are_refused():
     lines = geopandas.GeoDataFrame(
         {"id": ["way/7", "way/9"], "to_id": [5, 5]},
         geometry=[LineString([(0, 0), (1, 0)]), LineString([(1, 0), (1, 1)])],
     )
-    edges = from_lines(lines).edges
-    assert list(edges.columns) == ["id", "from_id", "to_id", "id_original", "to_id_original", "geometry"]
-    assert edges["id_original"].tolist() == ["way/7", "way/9"]
-    assert edges["id"].tolist() == [0, 1] and edges["to_id"].tolist() == [1, 2]
-
-    # an index named as a topology column is kept as the index, under the other name
-    edges = from_lines(lines.set_index("id")).edges
-    assert edges.index.name == "id_original" and edges.index.tolist() == ["way/7", "way/9"]
-    assert edges["id"].tolist() == [0, 1]
-
-    lines["id_original"] = 0
-    message = "lines: 'id' would be kept as 'id_original', which is already a column"
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError) as refused:
         from_lines(lines)
+    message = str(refused.value)
+    assert "lines: a column is already named 'id'; rename it, or if the data already has topology" in message
+    assert "lines: a column is already named 'to_id'" in message
+    assert [row["row"] for row in line_problems(lines).to_pylist()] == [None, None]
+
+    renamed = lines.rename(columns={"id": "osm_id", "to_id": "to_code"})
+    assert from_lines(renamed).edges["osm_id"].tolist() == ["way/7", "way/9"]
+
+
+def test_every_row_with_a_problem_is_listed():
+    shapes = [None] * 30 + [LineString([(0, 0), (1, 1)]), Point(0, 0), LineString([(1, 1), (2, 2)])]
+    lines = geopandas.GeoDataFrame({"name": [str(i) for i in range(33)]}, geometry=shapes)
+    with pytest.raises(ValueError, match=r"lines: 30 rows with a null geometry \(0, 1, 2, 3, 4, ...\)"):
+        from_lines(lines)
+
+    problems = line_problems(lines)
+    assert problems.schema.names == ["table", "row", "problem"]
+    assert problems["row"].to_pylist() == [*range(30), 31]
+    assert set(problems["problem"].to_pylist()) == {"a null geometry", "a point where a line is needed"}
+
+    keep = np.setdiff1d(np.arange(len(lines)), problems["row"])
+    network = from_lines(lines.iloc[keep])
+    assert network.edges["name"].tolist() == ["30", "32"]
+    assert line_problems(lines.iloc[keep]).num_rows == 0
+
+
+def test_a_network_lists_every_row_that_stops_it_being_strict():
+    network = from_lines(geopandas.GeoSeries([LineString([(0, 0), (1, 0)]), LineString([(1, 0), (1, 1)])]))
+    assert network.problem_rows().num_rows == 0
+
+    edges = network.edges
+    edges["to_id"] = np.array([7, 8], dtype="uint64")
+    broken = snkit.Network(network.nodes, edges.set_crs("EPSG:4326"))
+    assert broken.problem_rows().to_pylist() == [
+        {"table": "edges", "row": 0, "problem": "a to_id that is not the id of a node"},
+        {"table": "edges", "row": 1, "problem": "a to_id that is not the id of a node"},
+        {"table": None, "row": None, "problem": "nodes and edges have different coordinate reference systems"},
+    ]
+    assert broken.problems() == [
+        "edges: 2 rows with a to_id that is not the id of a node (0, 1)",
+        "nodes and edges have different coordinate reference systems",
+    ]
 
 
 def test_the_geometry_column_keeps_its_name_and_other_inputs_are_taken():
@@ -244,4 +292,4 @@ def test_functions_from_snkit_1_take_a_constructed_network():
     graph = snkit.network.to_networkx(network)
     assert sorted(len(part) for part in networkx.connected_components(graph)) == [2, 3]
     labelled = snkit.network.add_component_ids(network)
-    assert labelled.nodes["component_id"].tolist() == [1, 1, 1, 2, 2]
+    assert labelled.edges["component_id"].tolist() == [1, 1, 2]

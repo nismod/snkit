@@ -62,6 +62,11 @@ def to_arrow(data: Any) -> Tuple[Any, Optional[str]]:
     )
 
 
+def from_stream(capsule: Any) -> pa.Table:
+    """A pyarrow Table from an Arrow C stream capsule that the core returned."""
+    return pa.table(Stream(capsule))
+
+
 def to_table(core: _core.Network, which: Which, wkb: bool = False) -> pa.Table:
     """A table of the network as a pyarrow Table. With ``wkb``, strict geometry is written as WKB."""
     return pa.table(Stream(getattr(core, which)(wkb=wkb)))

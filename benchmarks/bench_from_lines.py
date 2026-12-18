@@ -59,8 +59,8 @@ def grid(n):
 def read(path, layer, where):
     """Lines from a file, and the name of the geometry column if it has to be given."""
     if path.suffix == ".parquet":
-        network = snkit.network.read_parquet(edges=path)
-        return network.edges_arrow, None
+        # the edges of a loose network are the table as it is stored
+        return snkit.network.read_parquet(edges=path).edges_arrow, None
     import pyogrio
 
     _, table = pyogrio.read_arrow(path, layer=layer, where=where)

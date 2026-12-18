@@ -100,15 +100,15 @@ pub enum Flaw {
 }
 
 impl Flaw {
-    /// Words that complete "N rows ...". `want` is "point" or "line".
+    /// Words that complete "a row with ...". `want` is "point" or "line".
     pub fn describe(self, want: &str) -> String {
         match self {
-            Flaw::Null => "with a null geometry".to_string(),
-            Flaw::Empty => "with an empty geometry".to_string(),
-            Flaw::OneVertex => "with a line of one vertex".to_string(),
-            Flaw::Type(found) => format!("with a {found} where a {want} is needed"),
-            Flaw::ExtraDimensions => "with Z or M coordinates".to_string(),
-            Flaw::Malformed => "with malformed WKB".to_string(),
+            Flaw::Null => "a null geometry".to_string(),
+            Flaw::Empty => "an empty geometry".to_string(),
+            Flaw::OneVertex => "a line of one vertex".to_string(),
+            Flaw::Type(found) => format!("a {found} where a {want} is needed"),
+            Flaw::ExtraDimensions => "Z or M coordinates".to_string(),
+            Flaw::Malformed => "malformed WKB".to_string(),
         }
     }
 }

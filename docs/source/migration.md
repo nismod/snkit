@@ -46,14 +46,16 @@ A network no longer follows later changes to a GeoDataFrame it was created from.
 Creating a `Network` stores the tables as given, as before. Such a network is
 *loose*. `Network.to_strict()` checks that the tables form a consistent topology
 and returns a *strict* network, or raises an error that lists every problem.
-`Network.problems()` returns the same list.
+`Network.problems()` returns the same list, and `Network.problem_rows()` returns
+a table with the row of each problem.
 
 Functions from snkit 1 accept either kind of network. They return loose
 networks, and their IDs are text such as `node_0`, where a strict network needs
 unsigned 64-bit integers.
 
 `snkit.network.from_lines` constructs a strict network from lines. It joins
-lines where their ends are exactly equal and assigns the IDs itself.
+lines where their ends are exactly equal and assigns the IDs itself, so the
+lines must not already have a column named `id`, `from_id` or `to_id`.
 
 ## Arrow and GeoParquet
 

@@ -14,8 +14,6 @@ use crate::report::Report;
 const LINES: &str = "lines";
 /// The columns that hold the topology of a strict network.
 const TOPOLOGY: [&str; 3] = ["id", "from_id", "to_id"];
-/// Added to the name of a column of the lines that has the name of a topology column.
-const ORIGINAL: &str = "_original";
 
 /// A place as a key: nodes join where both coordinates are equal. Negative
 /// zero equals zero, so the two have one key.
@@ -27,71 +25,26 @@ fn unsigned(name: &str) -> Field {
     Field::new(name, DataType::UInt64, false)
 }
 
-/// Rename a column in the description of a table that pandas keeps in the
-/// schema metadata. Without this, pandas would read the new topology column
-/// with the type and role of the column that had its name.
-fn rename_for_pandas(metadata: &mut HashMap<String, String>, from: &str, to: &str) {
-    let Some(text) = metadata.get("pandas") else {
-        return;
-    };
-    let Ok(mut described) = serde_json::from_str::<serde_json::Value>(text) else {
-        return;
-    };
-    let rename = |value: &mut serde_json::Value| {
-        if value.as_str() == Some(from) {
-            *value = to.into();
-        }
-    };
-    for key in ["columns", "index_columns"] {
-        let Some(entries) = described.get_mut(key).and_then(|entries| entries.as_array_mut()) else {
-            continue;
-        };
-        for entry in entries {
-            match entry {
-                serde_json::Value::Object(column) => {
-                    if column.get("field_name").and_then(|name| name.as_str()) == Some(from) {
-                        column.values_mut().for_each(rename);
-                    }
-                }
-                name => rename(name),
-            }
-        }
-    }
-    metadata.insert("pandas".to_string(), described.to_string());
-}
-
-/// The fields of the lines, with any column named as a topology column
-/// renamed, and the schema metadata to match.
-fn attribute_fields(lines: &Table, report: &mut Report) -> (Vec<Arc<Field>>, HashMap<String, String>) {
-    let schema = lines.schema();
-    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
-    let mut metadata: HashMap<String, String> = schema.metadata().clone().into();
-    for name in TOPOLOGY {
-        let Ok(index) = schema.index_of(name) else {
-            continue;
-        };
-        let renamed = format!("{name}{ORIGINAL}");
-        if schema.index_of(&renamed).is_ok() {
-            report.text(format!(
-                "{LINES}: '{name}' would be kept as '{renamed}', which is already a column"
-            ));
-        } else {
-            rename_for_pandas(&mut metadata, name, &renamed);
-            fields[index] = Arc::new(fields[index].as_ref().clone().with_name(renamed));
-        }
-    }
-    (fields, metadata)
-}
-
-/// Build the nodes and edges of a strict network from a table of lines.
+/// Build the nodes and edges of a strict network from a table of lines,
+/// recording each problem with the lines in `report`.
 ///
-/// Returns the tables, or one message for each kind of problem with the lines.
-pub(crate) fn from_lines(lines: &Table) -> Result<(Table, Table), Vec<String>> {
-    let mut report = Report::default();
-    let (fields, metadata) = attribute_fields(lines, &mut report);
+/// Returns the tables, or `None` if there is any problem.
+pub(crate) fn from_lines(lines: &Table, report: &mut Report) -> Option<(Table, Table)> {
+    // the topology columns are for the network to fill
+    for name in TOPOLOGY {
+        if lines.schema().index_of(name).is_ok() {
+            report.whole(
+                Some(LINES),
+                format!(
+                    "a column is already named '{name}'; rename it, or if the data already has \
+                     topology, make a network from its nodes and edges and check it with to_strict"
+                ),
+            );
+        }
+    }
     let Some(index) = lines.geometry() else {
-        report.text(format!("{LINES}: no geometry column"));
-        return Err(report.messages());
+        report.whole(Some(LINES), "no geometry column");
+        return None;
     };
     let geometry_field = lines.schema().field(index);
 
@@ -111,23 +64,23 @@ pub(crate) fn from_lines(lines: &Table) -> Result<(Table, Table), Vec<String>> {
             Ok(found) => {
                 for row in 0..found.ok.len() {
                     if found.ok[row] && !found.line(row).iter().all(|number| number.is_finite()) {
-                        report.row(LINES, "with a coordinate that is not finite", (base + row) as u64);
+                        report.row(LINES, "a coordinate that is not finite", (base + row) as u64);
                     }
                 }
                 base += found.ok.len();
                 read.push(found);
             }
             Err(message) => {
-                report.text(format!("{LINES}: {message}"));
+                report.whole(Some(LINES), message);
                 break;
             }
         }
     }
     if !report.is_empty() {
-        return Err(report.messages());
+        return None;
     }
 
-    // one node for each place where a line starts or ends, numbered as first met
+    // one node for each place where a line starts or ends
     let mut node_of: HashMap<[u64; 2], u64> = HashMap::new();
     let mut node_xy: Vec<f64> = Vec::new();
     let mut node_at = |xy: &[f64]| -> u64 {
@@ -138,11 +91,13 @@ pub(crate) fn from_lines(lines: &Table) -> Result<(Table, Table), Vec<String>> {
     };
 
     let mut edge_fields = TOPOLOGY.map(|name| Arc::new(unsigned(name))).to_vec();
-    edge_fields.extend(fields);
+    edge_fields.extend(lines.schema().fields().iter().cloned());
     let geometry_index = TOPOLOGY.len() + index;
-    edge_fields[geometry_index] =
-        Arc::new(geometry::line_field(geometry_field).with_name(edge_fields[geometry_index].name().clone()));
-    let edge_schema = Arc::new(Schema::new_with_metadata(edge_fields, metadata));
+    edge_fields[geometry_index] = Arc::new(geometry::line_field(geometry_field));
+    let edge_schema = Arc::new(Schema::new_with_metadata(
+        edge_fields,
+        lines.schema().metadata().clone(),
+    ));
 
     let mut batches = Vec::with_capacity(read.len());
     let mut next_id = 0u64;
@@ -163,7 +118,8 @@ pub(crate) fn from_lines(lines: &Table) -> Result<(Table, Table), Vec<String>> {
         ];
         columns.extend(batch.columns().iter().cloned());
         columns[geometry_index] = geometry::line_array(found.xy, found.offsets);
-        batches.push(RecordBatch::try_new(edge_schema.clone(), columns).map_err(|e| vec![e.to_string()])?);
+        let batch = RecordBatch::try_new(edge_schema.clone(), columns);
+        batches.push(batch.expect("the columns have the length of the lines"));
     }
     let edges = Table::from_parts(edge_schema, batches, Some(geometry_index));
 
@@ -176,7 +132,7 @@ pub(crate) fn from_lines(lines: &Table) -> Result<(Table, Table), Vec<String>> {
         Arc::new(UInt64Array::from_iter_values(0..count)),
         geometry::point_array(node_xy),
     ];
-    let batch = RecordBatch::try_new(node_schema.clone(), columns).map_err(|e| vec![e.to_string()])?;
-    let nodes = Table::from_parts(node_schema, vec![batch], Some(1));
-    Ok((nodes, edges))
+    let batch = RecordBatch::try_new(node_schema.clone(), columns);
+    let nodes = Table::from_parts(node_schema, vec![batch.expect("one id for each point")], Some(1));
+    Some((nodes, edges))
 }

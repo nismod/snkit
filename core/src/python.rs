@@ -140,6 +140,25 @@ impl PyNetwork {
         export(py, self.inner.edges(), wkb)
     }
 
+    /// Every problem that stops this network from being strict, as an Arrow C stream capsule.
+    fn problem_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py.detach(|| self.inner.problem_rows());
+        stream(py, &table)
+    }
+
+    /// Every problem that stops lines from forming a network, as an Arrow C stream capsule.
+    #[staticmethod]
+    #[pyo3(signature = (lines, geometry=None))]
+    fn line_problems<'py>(
+        py: Python<'py>,
+        lines: &Bound<'py, PyAny>,
+        geometry: Option<&str>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let lines = table_from(Some(lines), geometry)?;
+        let table = py.detach(|| Network::line_problems(&lines));
+        stream(py, &table)
+    }
+
     #[getter]
     fn nodes_geometry(&self) -> Option<&str> {
         self.inner.nodes().geometry_name()

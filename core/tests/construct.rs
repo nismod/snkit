@@ -95,18 +95,52 @@ fn roads() -> Vec<Option<Vec<u8>>> {
     ]
 }
 
+/// The place of each node, by its id.
+fn places(network: &Network) -> HashMap<u64, [f64; 2]> {
+    let ids = unsigned(network.nodes(), "id");
+    let places: HashMap<u64, [f64; 2]> = ids.iter().copied().zip(points(network.nodes())).collect();
+    assert_eq!(places.len(), ids.len(), "node ids are unique");
+    places
+}
+
 #[test]
-fn lines_join_at_equal_ends_and_are_numbered_as_met() {
+fn lines_join_at_equal_ends() {
     let network = Network::from_lines(&lines(roads(), 4)).unwrap();
     assert!(network.is_strict());
 
     let (nodes, edges) = (network.nodes(), network.edges());
     assert_eq!(unsigned(edges, "id"), [0, 1, 2, 3, 4, 5]);
-    assert_eq!(unsigned(edges, "from_id"), [0, 1, 3, 1, 4, 5]);
-    assert_eq!(unsigned(edges, "to_id"), [1, 2, 1, 1, 4, 6]);
-    assert_eq!(unsigned(nodes, "id"), [0, 1, 2, 3, 4, 5, 6]);
+    // each edge runs between the nodes at the places where its line starts and ends
+    let places = places(&network);
+    let from: Vec<[f64; 2]> = unsigned(edges, "from_id").iter().map(|id| places[id]).collect();
+    let to: Vec<[f64; 2]> = unsigned(edges, "to_id").iter().map(|id| places[id]).collect();
     assert_eq!(
-        points(nodes),
+        from,
+        [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [3.0, 3.0],
+            [1.0, 0.0],
+            [7.0, 7.0],
+            [8.0, 8.0]
+        ]
+    );
+    assert_eq!(
+        to,
+        [
+            [1.0, 0.0],
+            [2.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [7.0, 7.0],
+            [9.0, 9.0]
+        ]
+    );
+    // there is one node at each of those places and no other
+    let mut found = points(nodes);
+    found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    assert_eq!(
+        found,
         [
             [0.0, 0.0],
             [1.0, 0.0],
@@ -197,8 +231,15 @@ fn only_exactly_equal_ends_join() {
         wkb_line(&[-0.0, 0.0, 5.0, 5.0]),
     ];
     let network = Network::from_lines(&lines(shapes, 8)).unwrap();
-    assert_eq!(unsigned(network.edges(), "from_id"), [0, 2, 4, 0]);
-    assert_eq!(unsigned(network.edges(), "to_id"), [1, 3, 5, 6]);
+    let (from, to) = (
+        unsigned(network.edges(), "from_id"),
+        unsigned(network.edges(), "to_id"),
+    );
+    assert_eq!(from[0], from[3]);
+    let mut ends = [&from[..3], &to[..]].concat();
+    ends.sort();
+    ends.dedup();
+    assert_eq!(ends.len(), 7, "no other ends join");
     assert_eq!(network.nodes().num_rows(), 7);
 }
 
@@ -214,51 +255,21 @@ fn no_lines_give_an_empty_strict_network() {
 }
 
 #[test]
-fn columns_named_as_topology_are_kept_under_another_name() {
+fn lines_with_a_topology_column_are_refused() {
     let shapes: ArrayRef = Arc::new(BinaryArray::from_iter(roads()));
     let codes: ArrayRef = Arc::new(Int64Array::from(vec![-5, 4, 4, 0, 9, 9]));
     let given = table(
         vec![
-            (Field::new("id", DataType::Int64, false), codes.clone()),
-            (Field::new("to_id", DataType::Int64, false), codes.clone()),
-            (geometry_field("geometry"), shapes.clone()),
-        ],
-        8,
-    );
-    let network = Network::from_lines(&given).unwrap();
-    let edges = network.edges();
-    let names: Vec<&str> = edges
-        .schema()
-        .fields()
-        .iter()
-        .map(|field| field.name().as_str())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "id",
-            "from_id",
-            "to_id",
-            "id_original",
-            "to_id_original",
-            "geometry"
-        ]
-    );
-    assert_eq!(edges.batches()[0].column(3).to_data(), codes.to_data());
-    assert_eq!(unsigned(edges, "id"), [0, 1, 2, 3, 4, 5]);
-
-    let clash = table(
-        vec![
-            (Field::new("id", DataType::Int64, false), codes.clone()),
-            (Field::new("id_original", DataType::Int64, false), codes),
+            (Field::new("to_id", DataType::Int64, false), codes),
             (geometry_field("geometry"), shapes),
         ],
         8,
     );
-    let error = Network::from_lines(&clash).unwrap_err();
+    let error = Network::from_lines(&given).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "the lines cannot form a network:\n- lines: 'id' would be kept as 'id_original', which is already a column"
+        "the lines cannot form a network:\n- lines: a column is already named 'to_id'; rename it, or if the \
+         data already has topology, make a network from its nodes and edges and check it with to_strict"
     );
 }
 
@@ -302,4 +313,92 @@ fn rows_that_are_not_lines_are_refused() {
         Network::from_lines(&Table::empty()).unwrap_err().problems,
         ["lines: no geometry column"]
     );
+}
+
+fn problem_rows(table: &Table) -> Vec<(Option<String>, Option<u64>, String)> {
+    let batch = &table.batches()[0];
+    let tables = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+    let rows = batch.column(1).as_any().downcast_ref::<UInt64Array>().unwrap();
+    let problems = batch.column(2).as_any().downcast_ref::<StringArray>().unwrap();
+    (0..batch.num_rows())
+        .map(|i| {
+            (
+                tables.is_valid(i).then(|| tables.value(i).to_string()),
+                rows.is_valid(i).then(|| rows.value(i)),
+                problems.value(i).to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn every_problem_row_is_listed_in_a_table() {
+    // more rows with one problem than a message lists
+    let mut shapes: Vec<Option<Vec<u8>>> = (0..20).map(|_| None).collect();
+    shapes.push(wkb_line(&[0.0, 0.0, 1.0, 1.0]));
+    shapes.push(wkb_line(&[0.0, 0.0]));
+    let given = lines(shapes, 6);
+    let error = Network::from_lines(&given).unwrap_err();
+    assert_eq!(
+        error.problems[0],
+        "lines: 20 rows with a null geometry (0, 1, 2, 3, 4, ...)"
+    );
+
+    let found = problem_rows(&Network::line_problems(&given));
+    assert_eq!(found.len(), 21);
+    for (row, problem) in found[..20].iter().enumerate() {
+        assert_eq!(
+            problem,
+            &(
+                Some("lines".to_string()),
+                Some(row as u64),
+                "a null geometry".to_string()
+            )
+        );
+    }
+    assert_eq!(
+        found[20],
+        (
+            Some("lines".to_string()),
+            Some(21),
+            "a line of one vertex".to_string()
+        )
+    );
+
+    // lines that can form a network have no problems
+    assert_eq!(Network::line_problems(&lines(roads(), 4)).num_rows(), 0);
+    let found = problem_rows(&Network::line_problems(&Table::empty()));
+    assert_eq!(
+        found,
+        [(Some("lines".to_string()), None, "no geometry column".to_string())]
+    );
+}
+
+#[test]
+fn a_network_lists_every_row_that_stops_it_being_strict() {
+    let network = Network::from_lines(&lines(roads(), 4)).unwrap();
+    assert_eq!(network.problem_rows().num_rows(), 0);
+
+    // without its nodes, both ends of all six edges are unknown
+    let loose = network.with_nodes(Table::empty());
+    let found = problem_rows(&loose.problem_rows());
+    assert_eq!(
+        found[0],
+        (Some("nodes".to_string()), None, "no 'id' column".to_string())
+    );
+    assert_eq!(
+        found[1],
+        (Some("nodes".to_string()), None, "no geometry column".to_string())
+    );
+    assert_eq!(found.len(), 2);
+
+    let nodes = network.nodes().clone();
+    let fewer = Table::try_new(nodes.schema().clone(), vec![nodes.batches()[0].slice(0, 1)], None).unwrap();
+    let found = problem_rows(&network.with_nodes(fewer).problem_rows());
+    let unknown_ends = found.iter().filter(|(table, row, problem)| {
+        table.as_deref() == Some("edges")
+            && row.is_some()
+            && problem.ends_with("that is not the id of a node")
+    });
+    assert!(unknown_ends.count() > 5);
 }

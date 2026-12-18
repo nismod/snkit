@@ -236,12 +236,21 @@ geometric crossings:
 5. Optionally merge nodes within a tolerance, as a repair.
 
 Step 1 is `snkit.network.from_lines`. It keeps every line as an edge, in the
-order given, and makes a node at each place where a line starts or ends.
-Edges are numbered from zero in the order of the lines. Nodes are numbered
-from zero in the order their places are first met, taking the start of each
-line before its end. A column of the lines named `id`, `from_id` or `to_id` is
-kept with `_original` added to its name. The lines are refused, with a list of
-every problem, if any row is not a line of finite coordinates.
+order given, and makes a node at each place where a line starts or ends. The
+`id` of an edge is the row number of its line. Node IDs are unique, and are
+the same whenever the same lines are given, but their order is not otherwise
+defined.
+
+The lines are refused, with a list of every problem, if any row is not a line
+of finite coordinates. A multi-part line is such a row: expanding it is for
+the caller, or for a pipeline written for one source such as OSM. The lines
+are also refused if a column is already named `id`, `from_id` or `to_id`. The
+caller renames such a column. Data that already has topology goes into a
+`Network` to be checked with `to_strict`.
+
+`snkit.network.line_problems` and `Network.problem_rows` return a table with
+a row for every problem, so that the caller can find the rows to fix or leave
+out.
 
 Steps 1 to 3 need no tolerance. Crossing search, overlap matching,
 simplification and linking nodes to the nearest edge serve other sources and

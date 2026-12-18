@@ -18,14 +18,15 @@ const EDGES: &str = "edges";
 /// unsigned 64-bit integers. A null is reported and read as `None`.
 fn ids(table: &Table, name: &'static str, column: &str, report: &mut Report) -> Option<Vec<Option<u64>>> {
     let Ok(index) = table.schema().index_of(column) else {
-        report.text(format!("{name}: no '{column}' column"));
+        report.whole(Some(name), format!("no '{column}' column"));
         return None;
     };
     let data_type = table.schema().field(index).data_type();
     if data_type != &DataType::UInt64 {
-        report.text(format!(
-            "{name}: '{column}' must be unsigned 64-bit integers, found {data_type}"
-        ));
+        report.whole(
+            Some(name),
+            format!("'{column}' must be unsigned 64-bit integers, found {data_type}"),
+        );
         return None;
     }
     let mut values = Vec::with_capacity(table.num_rows());
@@ -37,7 +38,7 @@ fn ids(table: &Table, name: &'static str, column: &str, report: &mut Report) -> 
             .unwrap();
         for value in array.iter() {
             if value.is_none() {
-                report.row(name, &format!("with a null {column}"), values.len() as u64);
+                report.row(name, &format!("a null {column}"), values.len() as u64);
             }
             values.push(value);
         }
@@ -51,7 +52,7 @@ fn unique(ids: &[Option<u64>], name: &'static str, report: &mut Report) -> HashM
     for (row, id) in ids.iter().enumerate() {
         if let Some(id) = id {
             if rows.contains_key(id) {
-                report.row(name, "with an id that an earlier row has", row as u64);
+                report.row(name, "an id that an earlier row has", row as u64);
             } else {
                 rows.insert(*id, row);
             }
@@ -65,10 +66,14 @@ fn finite(xy: &[f64]) -> bool {
 }
 
 /// The geometry field of a table, or `None` with a report if there is none.
-fn geometry_field<'a>(table: &'a Table, name: &str, report: &mut Report) -> Option<(usize, &'a Field)> {
+fn geometry_field<'a>(
+    table: &'a Table,
+    name: &'static str,
+    report: &mut Report,
+) -> Option<(usize, &'a Field)> {
     let found = table.geometry().map(|index| (index, table.schema().field(index)));
     if found.is_none() {
-        report.text(format!("{name}: no geometry column"));
+        report.whole(Some(name), "no geometry column");
     }
     found
 }
@@ -94,17 +99,15 @@ fn replace_geometry(table: &Table, index: usize, field: Field, arrays: Vec<Array
     Table::from_parts(schema, batches, Some(index))
 }
 
-/// Check that the tables are a strict network.
+/// Check that the tables are a strict network, recording each problem in `report`.
 ///
 /// Returns the tables with their geometry as GeoArrow points and lines, or
-/// one message for each kind of problem.
-pub(crate) fn check(nodes: &Table, edges: &Table) -> Result<(Table, Table), Vec<String>> {
-    let mut report = Report::default();
-
+/// `None` if there is any problem.
+pub(crate) fn check(nodes: &Table, edges: &Table, report: &mut Report) -> Option<(Table, Table)> {
     // nodes: unique ids, and a finite point each
-    let node_ids = ids(nodes, NODES, "id", &mut report);
-    let node_rows = node_ids.as_deref().map(|ids| unique(ids, NODES, &mut report));
-    let node_geometry = geometry_field(nodes, NODES, &mut report);
+    let node_ids = ids(nodes, NODES, "id", report);
+    let node_rows = node_ids.as_deref().map(|ids| unique(ids, NODES, report));
+    let node_geometry = geometry_field(nodes, NODES, report);
     let mut node_xy: Vec<f64> = Vec::new();
     let mut node_ok: Vec<bool> = Vec::new();
     let mut node_lengths = Vec::new();
@@ -126,27 +129,27 @@ pub(crate) fn check(nodes: &Table, edges: &Table) -> Result<(Table, Table), Vec<
                     node_ok.extend(points.ok);
                 }
                 Err(message) => {
-                    report.text(format!("{NODES}: {message}"));
+                    report.whole(Some(NODES), message);
                     break;
                 }
             }
         }
         for row in 0..node_ok.len() {
             if node_ok[row] && !finite(&node_xy[2 * row..2 * row + 2]) {
-                report.row(NODES, "with a coordinate that is not finite", row as u64);
+                report.row(NODES, "a coordinate that is not finite", row as u64);
                 node_ok[row] = false;
             }
         }
     }
 
     // edges: unique ids, and a finite line each, between the points of its nodes
-    let edge_ids = ids(edges, EDGES, "id", &mut report);
+    let edge_ids = ids(edges, EDGES, "id", report);
     if let Some(ids) = &edge_ids {
-        unique(ids, EDGES, &mut report);
+        unique(ids, EDGES, report);
     }
-    let from = ids(edges, EDGES, "from_id", &mut report);
-    let to = ids(edges, EDGES, "to_id", &mut report);
-    let edge_geometry = geometry_field(edges, EDGES, &mut report);
+    let from = ids(edges, EDGES, "from_id", report);
+    let to = ids(edges, EDGES, "to_id", report);
+    let edge_geometry = geometry_field(edges, EDGES, report);
     let mut edge_lines: Vec<Lines> = Vec::new();
     if let Some((index, field)) = edge_geometry {
         let encoding = geometry::encoding(field);
@@ -162,13 +165,13 @@ pub(crate) fn check(nodes: &Table, edges: &Table) -> Result<(Table, Table), Vec<
             let mut lines = match read {
                 Ok(lines) => lines,
                 Err(message) => {
-                    report.text(format!("{EDGES}: {message}"));
+                    report.whole(Some(EDGES), message);
                     break;
                 }
             };
             for row in 0..lines.ok.len() {
                 if lines.ok[row] && !finite(lines.line(row)) {
-                    report.row(EDGES, "with a coordinate that is not finite", (base + row) as u64);
+                    report.row(EDGES, "a coordinate that is not finite", (base + row) as u64);
                     lines.ok[row] = false;
                 }
             }
@@ -191,7 +194,7 @@ pub(crate) fn check(nodes: &Table, edges: &Table) -> Result<(Table, Table), Vec<
                 let Some(&node) = node_rows.get(id) else {
                     report.row(
                         EDGES,
-                        &format!("with a {column} that is not the id of a node"),
+                        &format!("a {column} that is not the id of a node"),
                         row as u64,
                     );
                     continue;
@@ -207,7 +210,7 @@ pub(crate) fn check(nodes: &Table, edges: &Table) -> Result<(Table, Table), Vec<
                     &xy[xy.len() - 2..]
                 };
                 if vertex != &node_xy[2 * node..2 * node + 2] {
-                    let what = format!("with a line that does not {end} at the point of its {column} node");
+                    let what = format!("a line that does not {end} at the point of its {column} node");
                     report.row(EDGES, &what, row as u64);
                 }
             }
@@ -216,12 +219,15 @@ pub(crate) fn check(nodes: &Table, edges: &Table) -> Result<(Table, Table), Vec<
 
     if let (Some((_, node_field)), Some((_, edge_field))) = (node_geometry, edge_geometry) {
         if geometry::crs(node_field) != geometry::crs(edge_field) {
-            report.text("nodes and edges have different coordinate reference systems".to_string());
+            report.whole(
+                None,
+                "nodes and edges have different coordinate reference systems",
+            );
         }
     }
 
     if !report.is_empty() {
-        return Err(report.messages());
+        return None;
     }
     let (Some((node_index, node_field)), Some((edge_index, edge_field))) = (node_geometry, edge_geometry)
     else {
@@ -240,7 +246,7 @@ pub(crate) fn check(nodes: &Table, edges: &Table) -> Result<(Table, Table), Vec<
         .into_iter()
         .map(|lines| geometry::line_array(lines.xy, lines.offsets))
         .collect();
-    Ok((
+    Some((
         replace_geometry(nodes, node_index, geometry::point_field(node_field), points),
         replace_geometry(edges, edge_index, geometry::line_field(edge_field), lines),
     ))

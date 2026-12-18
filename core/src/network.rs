@@ -7,6 +7,7 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
 use crate::geometry::{self, Encoding};
+use crate::report::Report;
 use crate::{construct, strict};
 
 /// An Arrow table: a schema and the record batches that hold its rows.
@@ -185,25 +186,41 @@ impl Network {
     /// where those places are exactly equal. Nothing else joins them: lines
     /// that cross, or that meet at a vertex along the way, stay apart.
     ///
-    /// Edges are numbered from zero in the order of the lines, and nodes
-    /// from zero in the order their places are first met, taking the start of
-    /// each line before its end. Every column of the lines is kept on the
-    /// edges. A column named `id`, `from_id` or `to_id` is kept with
-    /// `_original` added to its name. The nodes have the geometry column name
-    /// and coordinate reference system of the lines.
+    /// The `id` of an edge is the row number of its line. Node `id` values
+    /// are unique, and are the same whenever the same lines are given, but
+    /// their order is not otherwise defined. Every column of the lines is
+    /// kept on the edges. The nodes have the geometry column name and
+    /// coordinate reference system of the lines.
     ///
-    /// No coordinate changes. Every row must be a line of at least two
-    /// vertices with finite XY coordinates, or the lines are refused with
-    /// every problem found.
+    /// No coordinate changes. The lines are refused, with every problem
+    /// found, if a row is not a line of at least two vertices with finite XY
+    /// coordinates, or if a column is already named `id`, `from_id` or
+    /// `to_id`. [`Network::line_problems`] gives the row of each problem.
     pub fn from_lines(lines: &Table) -> Result<Network, InvalidLines> {
-        match construct::from_lines(lines) {
-            Ok((nodes, edges)) => Ok(Network {
+        let mut report = Report::summary();
+        match construct::from_lines(lines, &mut report) {
+            Some((nodes, edges)) => Ok(Network {
                 nodes,
                 edges,
                 strict: true,
             }),
-            Err(problems) => Err(InvalidLines { problems }),
+            None => Err(InvalidLines {
+                problems: report.messages(),
+            }),
         }
+    }
+
+    /// Every problem that stops [`Network::from_lines`] from taking these
+    /// lines, as a table.
+    ///
+    /// The table has a row for each problem, with the columns `table`, which
+    /// is always `lines`, `row`, the number of the row of the lines, and
+    /// `problem`. A problem with the whole table has a null `row`. The table
+    /// is empty if the lines can form a network.
+    pub fn line_problems(lines: &Table) -> Table {
+        let mut report = Report::every_row();
+        construct::from_lines(lines, &mut report);
+        report.table()
     }
 
     pub fn nodes(&self) -> &Table {
@@ -238,21 +255,40 @@ impl Network {
         if self.strict {
             return Ok(self.clone());
         }
-        match strict::check(&self.nodes, &self.edges) {
-            Ok((nodes, edges)) => Ok(Network {
+        let mut report = Report::summary();
+        match strict::check(&self.nodes, &self.edges, &mut report) {
+            Some((nodes, edges)) => Ok(Network {
                 nodes,
                 edges,
                 strict: true,
             }),
-            Err(problems) => Err(NotStrict { problems }),
+            None => Err(NotStrict {
+                problems: report.messages(),
+            }),
         }
     }
 
-    /// The problems that stop this network from being strict. A strict network has none.
+    /// The problems that stop this network from being strict, one message
+    /// for each kind of problem. A strict network has none.
     pub fn problems(&self) -> Vec<String> {
         self.to_strict()
             .err()
             .map(|error| error.problems)
             .unwrap_or_default()
+    }
+
+    /// Every problem that stops this network from being strict, as a table.
+    ///
+    /// The table has a row for each problem, with the columns `table`
+    /// (`nodes` or `edges`), `row`, the number of the row in that table, and
+    /// `problem`. A problem with a whole table has a null `row`, and a
+    /// problem with the network has a null `table` as well. A strict network
+    /// gives an empty table.
+    pub fn problem_rows(&self) -> Table {
+        let mut report = Report::every_row();
+        if !self.strict {
+            strict::check(&self.nodes, &self.edges, &mut report);
+        }
+        report.table()
     }
 }

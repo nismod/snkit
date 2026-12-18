@@ -163,6 +163,19 @@ class Network:
         """List what stops the network from being strict. A strict network has no problems."""
         return self._core.problems()
 
+    def problem_rows(self) -> Any:
+        """List every row that stops the network from being strict, as a ``pyarrow.Table``.
+
+        The table has a row for each problem, with the columns ``table``
+        (``nodes`` or ``edges``), ``row`` (the number of the row in that
+        table, from zero) and ``problem``. A problem with a whole table has a
+        null ``row``, and a problem with the network has a null ``table`` as
+        well. A strict network gives an empty table.
+
+        `problems` gives the same problems as one message for each kind.
+        """
+        return _arrow.from_stream(self._core.problem_rows())
+
     def to_strict(self) -> Network:
         """Check the network and return it as a strict network.
 
@@ -184,7 +197,7 @@ class Network:
         ------
         ValueError
             If any rule is broken. The message lists every problem, as
-            `problems` does.
+            `problems` does. `problem_rows` gives the row of each.
         """
         return Network._wrap(self._core.to_strict())
 
@@ -314,11 +327,10 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
     exactly equal. Nothing else joins them: lines that cross, or that meet at
     a vertex along the way, stay apart.
 
-    Edges have ``id`` values from zero in the order of the lines. Nodes have
-    ``id`` values from zero in the order their places are first met, taking
-    the start of each line before its end. Every column of the lines is kept
-    on the edges. A column named ``id``, ``from_id`` or ``to_id`` is kept with
-    ``_original`` added to its name, such as ``id_original``.
+    The ``id`` of an edge is the row number of its line, from zero. Node
+    ``id`` values are unique, and are the same whenever the same lines are
+    given, but their order is not otherwise defined. Every column of the
+    lines is kept on the edges.
 
     No coordinate changes, and no line is dropped or split.
 
@@ -326,7 +338,8 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
     ----------
     lines : geopandas.GeoDataFrame, geopandas.GeoSeries or Arrow table
         Every row must be a line of at least two vertices with finite XY
-        coordinates. A line may be closed or have no length.
+        coordinates. A line may be closed or have no length. No column may
+        be named ``id``, ``from_id`` or ``to_id``.
     geometry : str, optional
         The name of the geometry column of an Arrow table. It is needed only
         when that column has no GeoArrow extension name and is not named
@@ -342,7 +355,10 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
     ------
     ValueError
         If any row cannot be an edge, such as a missing geometry or a
-        multi-part line. The message lists every problem.
+        multi-part line, or if a column has the name of a topology column.
+        The message lists every problem. `line_problems` gives the row of
+        each. For data that already has topology, make a `Network` from its
+        nodes and edges and call `Network.to_strict`.
 
     Examples
     --------
@@ -354,13 +370,45 @@ def from_lines(lines: Any, geometry: Optional[str] = None) -> Network:
     >>> network = from_lines(lines)
     >>> network
     <snkit.Network: 3 nodes, 2 edges, strict>
-    >>> network.edges[["id", "from_id", "to_id", "name"]]
-       id  from_id  to_id name
-    0   0        0      1   A1
-    1   1        1      2   A2
+    >>> list(network.edges.columns)
+    ['id', 'from_id', 'to_id', 'name', 'geometry']
+    >>> bool(network.edges.to_id[0] == network.edges.from_id[1])
+    True
     """
     table, active_geometry = _arrow.to_arrow(lines)
     return Network._wrap(_core.Network.from_lines(table, geometry or active_geometry))
+
+
+def line_problems(lines: Any, geometry: Optional[str] = None) -> Any:
+    """List every row that stops `from_lines` from taking these lines, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table`` (always
+    ``lines``), ``row`` (the number of the row of the lines, from zero) and
+    ``problem``. A problem with the whole table has a null ``row``. The table
+    is empty if the lines can form a network.
+
+    Use the ``row`` values to look at, fix or leave out those rows.
+
+    Parameters
+    ----------
+    lines : geopandas.GeoDataFrame, geopandas.GeoSeries or Arrow table
+    geometry : str, optional
+        The name of the geometry column, as for `from_lines`.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString, Point
+    >>> lines = geopandas.GeoSeries([LineString([(0, 0), (1, 0)]), None, Point(1, 1)])
+    >>> line_problems(lines).to_pylist()  # doctest: +NORMALIZE_WHITESPACE
+    [{'table': 'lines', 'row': 1, 'problem': 'a null geometry'},
+     {'table': 'lines', 'row': 2, 'problem': 'a point where a line is needed'}]
+    >>> import numpy
+    >>> keep = numpy.setdiff1d(numpy.arange(len(lines)), line_problems(lines)["row"])
+    >>> from_lines(lines.iloc[keep])
+    <snkit.Network: 2 nodes, 1 edges, strict>
+    """
+    table, active_geometry = _arrow.to_arrow(lines)
+    return _arrow.from_stream(_core.Network.line_problems(table, geometry or active_geometry))
 
 
 def read_file(
