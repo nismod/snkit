@@ -242,7 +242,7 @@ def test_splits_that_cannot_be_applied_are_refused():
         ({"edge": [0], "vertex": [1], "node": [0]}, "splits: 1 row with a node that is not at the vertex (0)"),
         ({"edge": [0], "vertex": [1], "node": [77]}, "splits: 1 row with a node that is not the id of a node (0)"),
         ({"edge": [-1], "vertex": [1]}, "splits: 1 row with a negative edge (0)"),
-        ({"edge": [0], "vertex": [None]}, "splits: 'vertex' must be whole numbers, found"),
+        ({"edge": [0], "vertex": [None]}, "splits: 1 row with a null edge or vertex (0)"),
         ({"edge": [0], "vertex": [1.0]}, "splits: 'vertex' must be whole numbers, found Float64"),
         ({"edge": [0]}, "splits: no 'vertex' column"),
     ]
