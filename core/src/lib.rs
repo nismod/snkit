@@ -12,6 +12,7 @@ pub mod geometry;
 mod graph;
 mod index;
 mod merge;
+mod metric;
 mod near;
 mod network;
 mod problems;
