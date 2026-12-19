@@ -170,13 +170,26 @@ unless all fit. It reads the rows as given and holds no state between them.
 | Through nodes | a chain of edges and the nodes between them | `nodes`, `edges` (lists, in order) | `merge_edges_through_nodes` |
 | Near nodes | a group of nodes and where to put them | `nodes`, `distances` (lists), `x`, `y`, `z` | `merge_nodes` |
 | Nearest edge | a node and a place on an edge | `node`, `edge`, `segment`, `fraction`, `x`, `y`, `z`, `distance` | `link_nodes_to_edges` |
-| Crossings (later) | an edge and a place where another meets it | `edge`, `segment`, `fraction`, `x`, `y`, `z`, `crossing`, `other_edge` | `add_vertices`, then the split |
+| Crossings | an edge and a place where another meets it | `edge`, `segment`, `fraction`, `x`, `y`, `z`, `crossing`, `other_edge` | `add_vertices`, then the split |
 
 A place along an edge is named by `segment`, the vertex its segment starts
 at, and `fraction`, how far along the segment it is. Those place a vertex
 without any test of whether a point is on a line, which rounding could fail.
 A row may also give the place as coordinates, which are then used as they
 are: that is how two edges that cross are given exactly the same point.
+
+A crossing is a place where two segments have exactly one point in common
+that is not a vertex of both edges. Whether they meet is decided exactly, on
+the coordinates as a plane and with no tolerance, using robust predicates; on
+real roads that costs a few per cent over plain floating point, and a caller
+can turn it off. The place where two segments cross is then worked out in
+floating point, so each line bends by a last digit through it. A crossing is
+one distinct place: an existing vertex's own coordinates where the place is
+one. Three or more segments that cross at a place with no vertex give places
+a last digit apart, which merging near nodes tidies. Segments that run along
+one another are left for overlap matching. On a geographic CRS a segment
+that spans more than 180 degrees of longitude is refused; following edges
+across the antimeridian on the sphere is future work.
 
 Two edits take no match. `add_nodes` brings points from another table into
 the network as nodes. `add_vertices` puts vertices into lines and splits

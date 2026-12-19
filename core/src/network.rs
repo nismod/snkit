@@ -12,7 +12,9 @@ use crate::geometry::{self, Dimension, Metadata};
 use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
-use crate::{components, construct, link, merge, near, nodes, split, strict, threads, topology, vertices};
+use crate::{
+    components, construct, crossings, link, merge, near, nodes, split, strict, threads, topology, vertices,
+};
 
 /// The names of the columns that hold the topology of a network.
 pub(crate) const ID: &str = "id";
@@ -613,5 +615,36 @@ impl Network {
     pub fn link_nodes(&self, links: &Table) -> Result<Network, Problems> {
         let mut problems = Problems::new("the nodes cannot be linked");
         link::link_nodes(self, links, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Find where edges meet without sharing a vertex.
+    ///
+    /// Two segments meet at a crossing if they have exactly one point in
+    /// common and it is not a vertex of both edges. Where they cross, each
+    /// edge needs a vertex there. Where a vertex of one lies along a segment
+    /// of the other, only the other needs one. An edge that crosses itself is
+    /// found too. Segments that run along one another are not crossings.
+    ///
+    /// Whether segments meet is decided on the coordinates as a plane, with
+    /// no tolerance. With `exact`, it is decided exactly, however close to a
+    /// line a vertex is. Without, it is decided in floating point, which is
+    /// faster and can be wrong for a vertex very near a line. With
+    /// `geographic`, an edge with a segment that spans more than 180 degrees
+    /// of longitude is refused: cut it at the antimeridian first.
+    ///
+    /// The table has a row for each edge at each place it needs a vertex:
+    /// `edge`, its id; `segment` and `fraction`, where along its line; `x`
+    /// and `y`, the place, which is the same in every row of one crossing;
+    /// `crossing`, a number that those rows share; and `other_edge`, the id
+    /// of an edge that meets it there. If the edges have Z, `z` is the
+    /// height to give the vertex: that of the other edge's vertex, or the
+    /// height between two edges that cross. `z_gap` is how far apart in
+    /// height the edges are there. The rows are in the order of the edges and
+    /// along each line. They can be filtered and given to
+    /// [`Network::add_vertices`].
+    pub fn crossings(&self, geographic: bool, exact: bool) -> Result<Table, Problems> {
+        let mut problems = Problems::new("the crossings cannot be found");
+        let found = threads::run(|| crossings::crossings(self, geographic, exact, &mut problems));
+        found.ok_or_else(|| problems.sorted())
     }
 }

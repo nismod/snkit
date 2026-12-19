@@ -1424,6 +1424,79 @@ def link_nodes_to_edges_problems(network: Network, links: Any) -> Any:
     return _arrow.from_stream(core.link_nodes_problems(_arrow.plain_table(links)))
 
 
+def match_crossings(network: Network, robust: bool = True) -> Any:
+    """Find where edges meet without sharing a vertex, as a ``pyarrow.Table``.
+
+    Use this for lines that are drawn across one another with no vertex
+    where they cross. In data such as OpenStreetMap, roads that cross without
+    sharing a vertex are usually a bridge or a tunnel and are not joined, so
+    it is not part of that pipeline.
+
+    Two segments meet at a crossing if they have exactly one point in common
+    and that point is not a vertex of both edges:
+
+    - Where they cross, each edge needs a vertex there.
+    - Where a vertex of one lies along a segment of the other, only the
+      other needs a vertex.
+
+    An edge that crosses itself is found too. Segments that run along one
+    another are not crossings. Whether segments meet is decided on the
+    coordinates as a plane, with no tolerance: an end that stops just short
+    of a line is not a crossing, and `match_nearest_edge` is for that.
+
+    The table has a row for each edge at each place it needs a vertex, in the
+    order of the edges and along each line:
+
+    - ``edge``: the ``id`` of the edge.
+    - ``segment`` and ``fraction``: where along its line, as for `add_vertices`.
+    - ``x``, ``y``: the place. It is the same in every row of one crossing,
+      so that the edges are given exactly the same point.
+    - ``z`` and ``z_gap``, if the edges have Z: the height to give the
+      vertex, and how far apart in height the edges are there. Where two
+      edges cross, ``z`` is the height between them. Filter on ``z_gap`` to
+      leave out edges that pass over one another.
+    - ``crossing``: a number that the rows of one crossing share.
+    - ``other_edge``: the ``id`` of an edge that meets it there.
+
+    Give the rows to `add_vertices`, and then split the edges where they
+    share the new vertices. A place where two segments cross is worked out in
+    floating point, so the vertex is as near to both lines as numbers allow
+    and each line bends very slightly through it.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    robust : bool, default True
+        Decide exactly whether segments meet, however close to a line a
+        vertex is. Without it the test is done in floating point, which is
+        faster and can be wrong for a vertex very near a line.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, or its coordinate reference system is
+        geographic and an edge has a segment that spans more than 180 degrees
+        of longitude. Cut such an edge at the antimeridian first.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoSeries([LineString([(0, 0), (4, 4)]), LineString([(0, 4), (4, 0)])])
+    >>> network = from_lines(lines)
+    >>> crossings = match_crossings(network)
+    >>> crossings.to_pandas()
+       edge  segment  fraction    x    y  crossing  other_edge
+    0     0        0       0.5  2.0  2.0         0           1
+    1     1        0       0.5  2.0  2.0         0           0
+    >>> crossed = add_vertices(network, crossings)
+    >>> split_edges_at_vertices(crossed, match_shared_vertices(crossed))
+    <snkit.Network: 5 nodes, 4 edges, strict>
+    """
+    core = _strict_core(network, "finding crossings")
+    return _arrow.from_stream(core.crossings(_is_geographic(core), bool(robust)))
+
+
 def label_components(network: Network, column: str = "component_id") -> Network:
     """Label the connected component of each node and edge, and return the new network.
 

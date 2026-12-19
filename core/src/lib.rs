@@ -8,6 +8,7 @@
 mod columns;
 mod components;
 mod construct;
+mod crossings;
 pub mod geometry;
 mod graph;
 mod index;

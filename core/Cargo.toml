@@ -20,6 +20,7 @@ geo-traits = "0.3"
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"], optional = true }
 geoarrow-array = { version = "0.10", default-features = false }
 rayon = "1"
+robust = "1"
 
 [features]
 default = []

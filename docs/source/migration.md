@@ -106,6 +106,11 @@ environment variable `SNKIT_THREADS` lowers the number. This is separate from
 nodes, and `add_vertices` adds vertices along the lines of edges without
 splitting them.
 
+`snkit.network.match_crossings` finds where edges meet without sharing a
+vertex, on a strict network. Give its rows to `add_vertices`, and then split
+where the edges share the new vertices. `split_edges_at_intersections` still
+works as before.
+
 `snkit.network.match_nearest_edge` and `link_nodes_to_edges` join nodes to the
 nearest place on an edge, on a strict network. `link_nodes_to_nearest_edge`
 still works as before. The new functions take a greatest distance, and on a

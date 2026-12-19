@@ -387,6 +387,20 @@ impl PyNetwork {
         let linked = py.detach(|| self.inner.link_nodes(&links));
         problems_of(py, linked, "the nodes cannot be linked")
     }
+
+    /// Where edges meet without sharing a vertex, as an Arrow C stream capsule.
+    /// Raises ValueError if the search is refused.
+    fn crossings<'py>(
+        &self,
+        py: Python<'py>,
+        geographic: bool,
+        exact: bool,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py
+            .detach(|| self.inner.crossings(geographic, exact))
+            .map_err(refused)?;
+        stream(py, &table)
+    }
 }
 
 /// Set how many threads operations run on. Zero is every CPU the process is allowed.

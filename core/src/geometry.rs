@@ -170,6 +170,11 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// How many lines there are.
+    pub fn rows(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
     /// How many vertices line `row` has.
     pub fn vertices(&self, row: usize) -> usize {
         (self.offsets[row + 1] - self.offsets[row]) as usize
