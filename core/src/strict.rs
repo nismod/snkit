@@ -265,6 +265,7 @@ pub(crate) fn check(nodes: &Table, edges: &Table, problems: &mut Problems) -> Op
         })
         .collect();
     Some(Network {
+        index: Default::default(),
         directed: false,
         node_layout,
         nodes: node_batches,

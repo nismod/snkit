@@ -274,10 +274,10 @@ def test_every_split_that_cannot_be_applied_is_listed():
         split_edges_at_vertices(network, splits)
     # one message for each kind of problem, in the order the kinds were found
     assert str(refused.value).split("\n- ")[1:] == [
+        "splits: 1 row with an edge that is not the id of an edge (1)",
         "splits: 1 row with a vertex that an earlier row lists for the same edge (4)",
         "splits: 2 rows with a vertex that is not between the ends of its line (2, 3)",
         "splits: 1 row with a node that is not the id of a node (5)",
-        "splits: 1 row with an edge that is not the id of an edge (1)",
     ]
     # the table lists them in the order of the rows, and without those rows the rest is applied
     problems = split_problems(network, splits)

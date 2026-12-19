@@ -162,17 +162,22 @@ def main():
     if args.directed:
         lines, counts["ways_reversed"] = timed("run_one_way_s", lambda: run_one_way(lines, geometry))
 
-    # leave out the rows that cannot be edges, such as a way of one node
-    problems = timed("line_problems_s", lambda: line_problems(lines, geometry=geometry))
-    if problems.num_rows:
+    def construct():
+        return from_lines(lines, geometry=geometry, directed=args.directed)
+
+    try:
+        network = timed("from_lines_s", construct)
+        counts["lines_left_out"] = 0
+    except ValueError:
+        # leave out the rows that cannot be edges, such as a way of one node, and try again
+        problems = timed("line_problems_s", lambda: line_problems(lines, geometry=geometry))
         if pc.any(pc.is_null(problems["row"])).as_py():
             sys.exit("the lines cannot form a network: " + "; ".join(problems["problem"].to_pylist()))
         keep = np.ones(lines.num_rows, dtype=bool)
         keep[problems["row"].to_numpy()] = False
         lines = lines.filter(pa.array(keep))
-    counts["lines_left_out"] = int(len(pc.unique(problems["row"])))
-
-    network = timed("from_lines_s", lambda: from_lines(lines, geometry=geometry, directed=args.directed))
+        counts["lines_left_out"] = int(len(pc.unique(problems["row"])))
+        network = timed("from_lines_s", construct)
     counts["nodes_from_lines"] = network.nodes_arrow.num_rows
     # the network has its own copy of the lines
     lines = None

@@ -15,6 +15,8 @@ use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
 use crate::columns::{next_id, whole_numbers};
 use crate::geometry::{self, Lines, Place};
+use crate::graph::Starts;
+use crate::index::mix;
 use crate::network::{EdgeBatch, Layout, Network, NodeBatch};
 use crate::problems::Problems;
 use crate::table::Table;
@@ -48,13 +50,6 @@ struct Seen {
 /// other places almost never do.
 fn fingerprint(place: &Place) -> u64 {
     place.iter().fold(0, |mixed, part| mix(mixed ^ part))
-}
-
-/// Mix the bits of a number, so that numbers that differ a little differ throughout.
-fn mix(mut number: u64) -> u64 {
-    number = (number ^ (number >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    number = (number ^ (number >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    number ^ (number >> 31)
 }
 
 /// A set of fingerprints that may also say yes to a few it does not hold: a
@@ -292,6 +287,8 @@ pub(crate) fn shared_vertices(network: &Network) -> Table {
 /// One split asked for along an edge.
 #[derive(Clone, Copy)]
 struct Asked {
+    /// The position of the edge among the edges.
+    edge: usize,
     vertex: u64,
     /// The node to join the pieces at, if one was named.
     node: Option<u64>,
@@ -299,101 +296,81 @@ struct Asked {
     row: u64,
 }
 
-/// The splits asked for along one edge, and whether the edge was found.
-#[derive(Default)]
-struct Cuts {
-    cuts: Vec<Asked>,
-    found: bool,
-}
-
 /// Read the table of splits and check every row against the network.
-/// Returns the splits by edge, in order along each line, or `None` if there
-/// is any problem.
-fn read_splits(network: &Network, splits: &Table, problems: &mut Problems) -> Option<HashMap<u64, Cuts>> {
+/// Returns the splits in the order of the edges and along each line, or
+/// `None` if there is any problem.
+fn read_splits(network: &Network, splits: &Table, problems: &mut Problems) -> Option<Vec<Asked>> {
     let edge = whole_numbers(splits, "edge", SPLITS, false, problems);
     let vertex = whole_numbers(splits, "vertex", SPLITS, false, problems);
     let node = whole_numbers(splits, "node", SPLITS, true, problems);
     let (edge, vertex) = (edge?, vertex?);
-    let mut asked: HashMap<u64, Cuts> = HashMap::new();
+    let edge_of = network.edge_lookup();
+    let mut asked: Vec<Asked> = Vec::with_capacity(edge.len());
     for row in 0..edge.len() {
         let (Some(edge), Some(vertex)) = (edge[row], vertex[row]) else {
             problems.row(SPLITS, "a null edge or vertex", row as u64);
             continue;
         };
-        asked.entry(edge).or_default().cuts.push(Asked {
+        let Some(edge) = edge_of.get(edge) else {
+            problems.row(SPLITS, "an edge that is not the id of an edge", row as u64);
+            continue;
+        };
+        asked.push(Asked {
+            edge,
             vertex,
             node: node.as_ref().and_then(|node| node[row]),
             row: row as u64,
         });
     }
+    asked.sort_unstable_by_key(|cut| (cut.edge, cut.vertex, cut.row));
 
-    // where the nodes that are named are
-    let place_size = geometry::place(network.edge_layout.dimension).size();
-    let mut named: HashMap<u64, Option<Place>> = HashMap::new();
-    let mut new_node_needed = false;
-    for cut in asked.values().flat_map(|cuts| &cuts.cuts) {
-        match cut.node {
-            Some(node) => drop(named.insert(node, None)),
-            None => new_node_needed = true,
-        }
-    }
-    for batch in &network.nodes {
-        for (row, id) in batch.ids.values().iter().enumerate() {
-            if let Some(at) = named.get_mut(id) {
-                *at = Some(geometry::place_key(
-                    &geometry::point(&batch.points, row)[..place_size],
-                ));
-            }
-        }
-    }
-    if new_node_needed && geometry::has_m(network.node_layout.dimension) {
+    if asked.iter().any(|cut| cut.node.is_none()) && geometry::has_m(network.node_layout.dimension) {
         problems.whole(
             Some("nodes"),
             "the nodes have M coordinates, which a new node cannot be given: remove M from the nodes",
         );
     }
 
-    for batch in &network.edges {
-        let lines = Lines::new(&batch.lines);
-        for (row, id) in batch.ids.values().iter().enumerate() {
-            let Some(found) = asked.get_mut(id) else { continue };
-            found.found = true;
-            found.cuts.sort_unstable_by_key(|cut| (cut.vertex, cut.row));
-            let count = lines.vertices(row) as u64;
-            let mut before = None;
-            for cut in &found.cuts {
-                if cut.vertex == 0 || cut.vertex >= count - 1 {
-                    problems.row(
-                        SPLITS,
-                        "a vertex that is not between the ends of its line",
-                        cut.row,
-                    );
-                    continue;
-                }
-                if before.replace(cut.vertex) == Some(cut.vertex) {
-                    problems.row(
-                        SPLITS,
-                        "a vertex that an earlier row lists for the same edge",
-                        cut.row,
-                    );
-                }
-                let at = geometry::place_key(&lines.vertex(row, cut.vertex as usize)[..place_size]);
-                match cut.node.map(|node| named[&node]) {
-                    Some(None) => problems.row(SPLITS, "a node that is not the id of a node", cut.row),
-                    Some(Some(place)) if place != at => {
-                        problems.row(SPLITS, "a node that is not at the vertex", cut.row)
-                    }
-                    _ => {}
-                }
-            }
+    let place_size = geometry::place(network.edge_layout.dimension).size();
+    let node_of = network.node_lookup();
+    let node_starts = Starts::new(network.nodes.iter().map(|batch| batch.ids.len()));
+    let edge_starts = Starts::new(network.edges.iter().map(|batch| batch.ids.len()));
+    let views: Vec<Lines> = network
+        .edges
+        .iter()
+        .map(|batch| Lines::new(&batch.lines))
+        .collect();
+    let mut before: Option<(usize, u64)> = None;
+    for cut in &asked {
+        let (batch, row) = edge_starts.at(cut.edge);
+        let lines = &views[batch];
+        let count = lines.vertices(row) as u64;
+        if cut.vertex == 0 || cut.vertex >= count - 1 {
+            problems.row(
+                SPLITS,
+                "a vertex that is not between the ends of its line",
+                cut.row,
+            );
+            continue;
         }
-    }
-    for cut in asked
-        .values()
-        .filter(|cuts| !cuts.found)
-        .flat_map(|cuts| &cuts.cuts)
-    {
-        problems.row(SPLITS, "an edge that is not the id of an edge", cut.row);
+        if before.replace((cut.edge, cut.vertex)) == Some((cut.edge, cut.vertex)) {
+            problems.row(
+                SPLITS,
+                "a vertex that an earlier row lists for the same edge",
+                cut.row,
+            );
+        }
+        let Some(node) = cut.node else { continue };
+        let Some(node) = node_of.get(node) else {
+            problems.row(SPLITS, "a node that is not the id of a node", cut.row);
+            continue;
+        };
+        let (node_batch, node_row) = node_starts.at(node);
+        let point = geometry::point(&network.nodes[node_batch].points, node_row);
+        let at = &lines.vertex(row, cut.vertex as usize)[..place_size];
+        if geometry::place_key(&point[..place_size]) != geometry::place_key(at) {
+            problems.row(SPLITS, "a node that is not at the vertex", cut.row);
+        }
     }
     problems.is_empty().then_some(asked)
 }
@@ -427,8 +404,13 @@ pub(crate) fn split_at_vertices(
     let mut new_node_coords: Vec<f64> = Vec::new();
     let mut new_node_ids = Vec::new();
     let mut edges = Vec::with_capacity(network.edges.len());
+    // the splits are in the order of the edges, so they are read off as the edges go by
+    let mut cuts = asked.iter().peekable();
+    let mut position = 0;
     for batch in &network.edges {
-        if !batch.ids.values().iter().any(|id| asked.contains_key(id)) {
+        let rows_before = position;
+        position += batch.ids.len();
+        if cuts.peek().is_none_or(|cut| cut.edge >= position) {
             edges.push(batch.clone());
             continue;
         }
@@ -448,12 +430,12 @@ pub(crate) fn split_at_vertices(
             };
         for (row, id) in batch.ids.values().iter().enumerate() {
             let last = lines.vertices(row) - 1;
-            let Some(found) = asked.get(id) else {
+            if cuts.peek().is_none_or(|cut| cut.edge != rows_before + row) {
                 piece(row, *id, batch.from.value(row), batch.to.value(row), 0..=last);
                 continue;
-            };
+            }
             let (mut start_node, mut start_vertex) = (batch.from.value(row), 0);
-            for cut in &found.cuts {
+            while let Some(cut) = cuts.next_if(|cut| cut.edge == rows_before + row) {
                 let vertex = cut.vertex as usize;
                 let numbers = &lines.vertex(row, vertex)[..place_size];
                 let node = cut.node.unwrap_or_else(|| {
@@ -553,6 +535,7 @@ pub(crate) fn split_at_vertices(
         };
     }
     Some(Network {
+        index: Default::default(),
         directed: network.directed,
         node_layout,
         nodes,

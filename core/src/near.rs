@@ -343,13 +343,7 @@ fn read_groups(
     };
     let (nodes, distances, x, y) = (nodes?, distances?, x?, y?);
 
-    let node_of: HashMap<u64, usize> = network
-        .nodes
-        .iter()
-        .flat_map(|batch| batch.ids.values().iter().copied())
-        .enumerate()
-        .map(|(at, id)| (id, at))
-        .collect();
+    let node_of = network.node_lookup();
     let mut read = Vec::new();
     let mut moved: HashMap<u64, Moved> = HashMap::new();
     for row in 0..nodes.len() {
@@ -383,7 +377,7 @@ fn read_groups(
         {
             report(problems, "a distance that is not a number, or is negative");
         }
-        let members: Option<Vec<usize>> = nodes.iter().map(|id| node_of.get(id).copied()).collect();
+        let members: Option<Vec<usize>> = nodes.iter().map(|id| node_of.get(*id)).collect();
         let Some(members) = members else {
             report(problems, "a node that is not the id of a node");
             continue;
@@ -544,6 +538,7 @@ pub(crate) fn merge_nodes(
     }
 
     Some(Network {
+        index: Default::default(),
         directed: network.directed,
         node_layout: Layout {
             attributes: plan.schema.clone(),

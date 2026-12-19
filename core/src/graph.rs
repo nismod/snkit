@@ -1,8 +1,6 @@
 //! The topology of a network as numbers: each node and edge by its position
 //! through the batches, and the two nodes of each edge.
 
-use std::collections::HashMap;
-
 use crate::network::Network;
 
 /// Where a row is: its batch, and its row within the batch.
@@ -11,8 +9,6 @@ pub(crate) type At = (usize, usize);
 pub(crate) struct Graph {
     /// The id of each node, by its position.
     pub node_ids: Vec<u64>,
-    /// The position of each node, by its id.
-    pub node_of: HashMap<u64, usize>,
     /// The id of each edge, by its position.
     pub edge_ids: Vec<u64>,
     /// The position of the node each edge starts at.
@@ -28,31 +24,22 @@ impl Graph {
             .iter()
             .flat_map(|batch| batch.ids.values().iter().copied())
             .collect();
-        let node_of: HashMap<u64, usize> = node_ids.iter().enumerate().map(|(at, id)| (*id, at)).collect();
+        let nodes = network.node_lookup();
+        let node = |id: &u64| nodes.get(*id).expect("the ends of an edge are nodes");
         let count = network.num_edges();
         let (mut from, mut to) = (Vec::with_capacity(count), Vec::with_capacity(count));
         let mut edge_ids = Vec::with_capacity(count);
         for batch in &network.edges {
             edge_ids.extend_from_slice(batch.ids.values());
-            from.extend(batch.from.values().iter().map(|id| node_of[id]));
-            to.extend(batch.to.values().iter().map(|id| node_of[id]));
+            from.extend(batch.from.values().iter().map(node));
+            to.extend(batch.to.values().iter().map(node));
         }
         Self {
             node_ids,
-            node_of,
             edge_ids,
             from,
             to,
         }
-    }
-
-    /// The position of each edge, by its id.
-    pub fn edge_of(&self) -> HashMap<u64, usize> {
-        self.edge_ids
-            .iter()
-            .enumerate()
-            .map(|(at, id)| (*id, at))
-            .collect()
     }
 
     /// The node at the other end of `edge` from `node`.

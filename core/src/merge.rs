@@ -190,7 +190,7 @@ fn read_chains(
     let nodes = whole_number_lists(chains, "nodes", CHAINS, problems);
     let edges = whole_number_lists(chains, "edges", CHAINS, problems);
     let (nodes, edges) = (nodes?, edges?);
-    let edge_of = graph.edge_of();
+    let (node_of, edge_of) = (network.node_lookup(), network.edge_lookup());
 
     // each row as positions, if it has the shape of a chain and names what exists once
     let mut listed: Vec<(u64, Vec<usize>, Vec<usize>)> = Vec::new();
@@ -208,8 +208,8 @@ fn read_chains(
             );
             continue;
         }
-        let found_nodes: Option<Vec<usize>> = nodes.iter().map(|id| graph.node_of.get(id).copied()).collect();
-        let found_edges: Option<Vec<usize>> = edges.iter().map(|id| edge_of.get(id).copied()).collect();
+        let found_nodes: Option<Vec<usize>> = nodes.iter().map(|id| node_of.get(*id)).collect();
+        let found_edges: Option<Vec<usize>> = edges.iter().map(|id| edge_of.get(*id)).collect();
         if found_nodes.is_none() {
             problems.row(CHAINS, "a node that is not the id of a node", row);
         }
@@ -412,6 +412,7 @@ pub(crate) fn merge_chains(
     }
 
     Some(Network {
+        index: Default::default(),
         directed: network.directed,
         node_layout: network.node_layout.clone(),
         nodes: without(&network.node_layout, &network.nodes, &passed),

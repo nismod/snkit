@@ -9,6 +9,7 @@ use geoarrow_array::array::{LineStringArray, PointArray};
 use geoarrow_array::GeoArrowArray;
 
 use crate::geometry::{self, Dimension, Metadata};
+use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
 use crate::{components, construct, merge, near, split, strict, threads};
@@ -74,6 +75,8 @@ pub(crate) struct EdgeBatch {
 /// other column of the tables the network was made from.
 #[derive(Debug, Clone)]
 pub struct Network {
+    /// The lookups from id to position, which are made when first needed.
+    pub(crate) index: Arc<Index>,
     pub(crate) directed: bool,
     pub(crate) node_layout: Layout,
     pub(crate) nodes: Vec<NodeBatch>,
@@ -219,6 +222,16 @@ impl Network {
     pub fn from_lines(lines: &Table) -> Result<Network, Problems> {
         let mut problems = Problems::new("the lines cannot form a network");
         construct::from_lines(lines, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// The position of each node among the nodes, by its id.
+    pub(crate) fn node_lookup(&self) -> &Lookup {
+        self.index.nodes(self.nodes.iter().map(|batch| &batch.ids))
+    }
+
+    /// The position of each edge among the edges, by its id.
+    pub(crate) fn edge_lookup(&self) -> &Lookup {
+        self.index.edges(self.edges.iter().map(|batch| &batch.ids))
     }
 
     /// Whether the edges have a direction.

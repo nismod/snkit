@@ -10,6 +10,7 @@ mod components;
 mod construct;
 pub mod geometry;
 mod graph;
+mod index;
 mod merge;
 mod near;
 mod network;
