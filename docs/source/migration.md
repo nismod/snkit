@@ -88,6 +88,10 @@ reference system the tolerance is in metres.
 A `Network` can be created as directed, with `directed=True`. The functions of
 snkit 1 do not read the setting, and the networks they return are undirected.
 
+The new operations run on several threads. `snkit.set_threads(n)` or the
+environment variable `SNKIT_THREADS` lowers the number. This is separate from
+`SNKIT_PROCESSES`, which the functions of snkit 1 still read.
+
 ## Arrow and GeoParquet
 
 `Network` accepts Arrow tables as well as GeoDataFrames. `Network.nodes_arrow`

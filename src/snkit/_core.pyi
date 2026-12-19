@@ -4,6 +4,9 @@ from typing import Any
 
 __version__: str
 
+def set_threads(threads: int) -> None: ...
+def get_threads() -> int: ...
+
 class Network:
     def __new__(cls, nodes: Any, edges: Any, directed: bool = False) -> Network: ...
     @staticmethod

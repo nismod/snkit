@@ -280,9 +280,23 @@ impl PyNetwork {
     }
 }
 
+/// Set how many threads operations run on. Zero is every CPU the process is allowed.
+#[pyfunction]
+fn set_threads(threads: usize) {
+    crate::threads::set_threads(threads);
+}
+
+/// How many threads operations run on.
+#[pyfunction]
+fn get_threads() -> usize {
+    crate::threads::threads()
+}
+
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyNetwork>()?;
+    module.add_function(wrap_pyfunction!(set_threads, module)?)?;
+    module.add_function(wrap_pyfunction!(get_threads, module)?)?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

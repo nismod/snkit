@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{new_null_array, ArrayRef, Float64Array, UInt32Array, UInt64Array};
@@ -17,6 +18,7 @@ use crate::geometry::{self, Lines, Place};
 use crate::network::{EdgeBatch, Layout, Network, NodeBatch};
 use crate::problems::Problems;
 use crate::table::Table;
+use rayon::prelude::*;
 
 const SPLITS: &str = "splits";
 
@@ -91,16 +93,21 @@ impl Maybe {
 /// every place in a map. Two places can have one fingerprint, and the set
 /// says yes to a few fingerprints it does not hold, so a place found here is
 /// only a candidate, to be counted exactly.
-fn crowded(network: &Network, place_size: usize) -> Maybe {
-    let mut visits: Vec<u64> = Vec::new();
-    for batch in &network.edges {
-        let lines = Lines::new(&batch.lines);
-        visits.reserve(numbers_of(&batch.lines) / lines.size);
-        for row in 0..batch.ids.len() {
-            visits.extend(runs(&lines, row, place_size).map(|(_, at)| fingerprint(&at)));
-        }
-    }
-    visits.sort_unstable();
+fn crowded(network: &Network, place_size: usize, parts: &[Part]) -> Maybe {
+    let views: Vec<Lines> = network
+        .edges
+        .iter()
+        .map(|batch| Lines::new(&batch.lines))
+        .collect();
+    let mut visits: Vec<u64> = parts
+        .par_iter()
+        .flat_map_iter(|(batch, rows)| {
+            let lines = &views[*batch];
+            rows.clone()
+                .flat_map(move |row| runs(lines, row, place_size).map(|(_, at)| fingerprint(&at)))
+        })
+        .collect();
+    visits.par_sort_unstable();
     let twice = |pair: &&[u64]| pair[0] == pair[1];
     let mut crowded = Maybe::new(visits.windows(2).filter(twice).count());
     for pair in visits.windows(2).filter(twice) {
@@ -109,12 +116,26 @@ fn crowded(network: &Network, place_size: usize) -> Maybe {
     crowded
 }
 
-/// How many numbers the coordinates of some lines have.
-fn numbers_of(lines: &geoarrow_array::array::LineStringArray) -> usize {
-    geometry::numbers(lines.coords()).len()
+/// Some rows of one batch of edges: a piece of work for one thread.
+type Part = (usize, Range<usize>);
+
+/// The edges in parts of at most a few thousand rows, in order.
+fn parts(network: &Network) -> Vec<Part> {
+    const ROWS: usize = 16_384;
+    let mut parts = Vec::new();
+    for (batch, edges) in network.edges.iter().enumerate() {
+        let rows = edges.ids.len();
+        parts.extend(
+            (0..rows)
+                .step_by(ROWS)
+                .map(|start| (batch, start..rows.min(start + ROWS))),
+        );
+    }
+    parts
 }
 
 /// A vertex at a place that may be shared.
+#[derive(Clone)]
 struct Candidate {
     batch: u32,
     row: u32,
@@ -157,7 +178,8 @@ impl Hasher for PlaceHasher {
 /// or null; and its coordinates `x`, `y` and, if the edges have it, `z`.
 pub(crate) fn shared_vertices(network: &Network) -> Table {
     let place_size = geometry::place(network.edge_layout.dimension).size();
-    let crowded = crowded(network, place_size);
+    let parts = parts(network);
+    let crowded = crowded(network, place_size, &parts);
 
     // the vertices at places that may be shared, in the order of the edges: few beside all there are
     let views: Vec<Lines> = network
@@ -165,32 +187,36 @@ pub(crate) fn shared_vertices(network: &Network) -> Table {
         .iter()
         .map(|batch| Lines::new(&batch.lines))
         .collect();
-    let mut candidates: Vec<Candidate> = Vec::new();
-    for (batch, lines) in views.iter().enumerate() {
-        for row in 0..network.edges[batch].ids.len() {
-            let found = candidates.len();
-            let mut last = 0;
-            for (vertex, place) in runs(lines, row, place_size) {
-                last = vertex;
-                if crowded.contains(fingerprint(&place)) {
-                    candidates.push(Candidate {
-                        batch: batch as u32,
-                        row: row as u32,
-                        vertex: vertex as u32,
-                        between: vertex > 0,
-                        place: 0,
-                    });
+    let found: Vec<Vec<Candidate>> = parts
+        .par_iter()
+        .map(|(batch, rows)| {
+            let lines = &views[*batch];
+            let mut candidates = Vec::new();
+            for row in rows.clone() {
+                let found = candidates.len();
+                let mut last = 0;
+                for (vertex, place) in runs(lines, row, place_size) {
+                    last = vertex;
+                    if crowded.contains(fingerprint(&place)) {
+                        candidates.push(Candidate {
+                            batch: *batch as u32,
+                            row: row as u32,
+                            vertex: vertex as u32,
+                            between: vertex > 0,
+                            place: 0,
+                        });
+                    }
+                }
+                // the last run of vertices is the end of the line
+                let end = candidates[found..].last_mut();
+                if let Some(end) = end.filter(|end| end.vertex as usize == last) {
+                    end.between = false;
                 }
             }
-            // the last run of vertices is the end of the line
-            if let Some(end) = candidates[found..]
-                .last_mut()
-                .filter(|end| end.vertex as usize == last)
-            {
-                end.between = false;
-            }
-        }
-    }
+            candidates
+        })
+        .collect();
+    let mut candidates = found.concat();
     drop(crowded);
 
     // count the visits to each of those places exactly, and find the node at each

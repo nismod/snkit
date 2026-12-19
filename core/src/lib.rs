@@ -20,7 +20,9 @@ mod reduce;
 mod split;
 mod strict;
 mod table;
+mod threads;
 
 pub use network::Network;
 pub use problems::Problems;
 pub use table::Table;
+pub use threads::{set_threads, threads};

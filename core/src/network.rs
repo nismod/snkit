@@ -11,7 +11,7 @@ use geoarrow_array::GeoArrowArray;
 use crate::geometry::{self, Dimension, Metadata};
 use crate::problems::Problems;
 use crate::table::Table;
-use crate::{components, construct, merge, near, split, strict};
+use crate::{components, construct, merge, near, split, strict, threads};
 
 /// The names of the columns that hold the topology of a network.
 pub(crate) const ID: &str = "id";
@@ -315,7 +315,7 @@ impl Network {
     ///
     /// The rows can be filtered and given to [`Network::split_edges_at_vertices`].
     pub fn shared_vertices(&self) -> Table {
-        split::shared_vertices(self)
+        threads::run(|| split::shared_vertices(self))
     }
 
     /// Split edges at the vertices listed in `splits`, and return the new

@@ -330,9 +330,17 @@ is the oldest supported version.
 Operations run in memory by default.
 
 The core runs in parallel on the CPUs the process is allowed to use, which
-respects a Slurm allocation. One setting lowers the number of threads. The
-result is the same at any thread count, apart from row order and the
+respects a Slurm allocation. One setting lowers the number of threads:
+`snkit.set_threads`, or the environment variable `SNKIT_THREADS` at the start.
+The result is the same at any thread count, apart from row order and the
 floating-point rounding noted above.
+
+Threads are added to an operation where a measurement on real data shows the
+time is. An operation is first made to do less work on one thread, since that
+helps at every thread count and usually lowers memory as well. The searches
+that find matches sort a small key for each feature and read the matches from
+the sorted order, in place of a hash map of every place: a sort uses little
+memory beyond its keys and runs well on many threads.
 
 Larger runs start from three explicit steps, with GeoParquet files between
 them:
