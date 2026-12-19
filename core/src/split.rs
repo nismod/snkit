@@ -3,7 +3,7 @@
 //! [`shared_vertices`] finds the vertices. [`split_at_vertices`] splits the
 //! edges at the vertices it is given, and does not search.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
@@ -45,43 +45,53 @@ struct Seen {
 /// A number for a place, well mixed: equal places have equal numbers, and
 /// other places almost never do.
 fn fingerprint(place: &Place) -> u64 {
-    let mut mixed = 0u64;
-    for part in place {
-        mixed ^= part;
-        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        mixed ^= mixed >> 31;
-    }
-    mixed
+    place.iter().fold(0, |mixed, part| mix(mixed ^ part))
 }
 
-/// A hasher for numbers that are already well mixed, which uses them as they are.
-#[derive(Default)]
-struct Mixed(u64);
+/// Mix the bits of a number, so that numbers that differ a little differ throughout.
+fn mix(mut number: u64) -> u64 {
+    number = (number ^ (number >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    number = (number ^ (number >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    number ^ (number >> 31)
+}
 
-impl Hasher for Mixed {
-    fn finish(&self) -> u64 {
-        self.0
+/// A set of fingerprints that may also say yes to a few it does not hold: a
+/// bit for each of the values that the first bits of a fingerprint can take.
+struct Maybe {
+    bits: Vec<u64>,
+    shift: u32,
+}
+
+impl Maybe {
+    /// A set with room for `count` fingerprints, of which about one in thirty
+    /// of those it does not hold is taken to be held.
+    fn new(count: usize) -> Self {
+        let size = (count.max(1) * 32).next_power_of_two().max(64);
+        Self {
+            bits: vec![0; size / 64],
+            shift: 64 - size.trailing_zeros(),
+        }
     }
 
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("only fingerprints are hashed")
+    fn insert(&mut self, fingerprint: u64) {
+        let bit = (fingerprint >> self.shift) as usize;
+        self.bits[bit / 64] |= 1 << (bit % 64);
     }
 
-    fn write_u64(&mut self, number: u64) {
-        self.0 = number;
+    fn contains(&self, fingerprint: u64) -> bool {
+        let bit = (fingerprint >> self.shift) as usize;
+        self.bits[bit / 64] & (1 << (bit % 64)) != 0
     }
 }
 
-type Fingerprints = HashSet<u64, BuildHasherDefault<Mixed>>;
-
-/// The fingerprints of the places that edges visit more than once.
+/// The places that edges may visit more than once.
 ///
 /// Most vertices are at a place that nothing else visits. Sorting one number
 /// for each vertex finds the few places that may be shared, without holding
-/// every place in a map. Two places can have one fingerprint, so a place
-/// found here is only a candidate, to be counted exactly.
-fn crowded(network: &Network, place_size: usize) -> Fingerprints {
+/// every place in a map. Two places can have one fingerprint, and the set
+/// says yes to a few fingerprints it does not hold, so a place found here is
+/// only a candidate, to be counted exactly.
+fn crowded(network: &Network, place_size: usize) -> Maybe {
     let mut visits: Vec<u64> = Vec::new();
     for batch in &network.edges {
         let lines = Lines::new(&batch.lines);
@@ -91,11 +101,10 @@ fn crowded(network: &Network, place_size: usize) -> Fingerprints {
         }
     }
     visits.sort_unstable();
-    let mut crowded = Fingerprints::default();
-    for pair in visits.windows(2) {
-        if pair[0] == pair[1] {
-            crowded.insert(pair[0]);
-        }
+    let twice = |pair: &&[u64]| pair[0] == pair[1];
+    let mut crowded = Maybe::new(visits.windows(2).filter(twice).count());
+    for pair in visits.windows(2).filter(twice) {
+        crowded.insert(pair[0]);
     }
     crowded
 }
@@ -103,6 +112,40 @@ fn crowded(network: &Network, place_size: usize) -> Fingerprints {
 /// How many numbers the coordinates of some lines have.
 fn numbers_of(lines: &geoarrow_array::array::LineStringArray) -> usize {
     geometry::numbers(lines.coords()).len()
+}
+
+/// A vertex at a place that may be shared.
+struct Candidate {
+    batch: u32,
+    row: u32,
+    vertex: u32,
+    /// Whether the vertex is between the ends of its line.
+    between: bool,
+    /// Which of the places that may be shared it is at, once they are counted.
+    place: u32,
+}
+
+/// A hasher for places, which mixes their numbers as a fingerprint does.
+#[derive(Default)]
+struct PlaceHasher(u64);
+
+impl Hasher for PlaceHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks_exact(8) {
+            self.write_u64(u64::from_ne_bytes(part.try_into().expect("eight bytes")));
+        }
+    }
+
+    fn write_u64(&mut self, part: u64) {
+        self.0 = mix(self.0 ^ part);
+    }
+
+    // the length of a place is always the same, so it adds nothing
+    fn write_usize(&mut self, _: usize) {}
 }
 
 /// Find the vertices along edges that are at the same place as a vertex of
@@ -116,57 +159,85 @@ pub(crate) fn shared_vertices(network: &Network) -> Table {
     let place_size = geometry::place(network.edge_layout.dimension).size();
     let crowded = crowded(network, place_size);
 
-    // what is at each place that may be shared: these are few beside all the places there are
-    let mut seen: HashMap<Place, Seen> = HashMap::new();
+    // the vertices at places that may be shared, in the order of the edges: few beside all there are
+    let views: Vec<Lines> = network
+        .edges
+        .iter()
+        .map(|batch| Lines::new(&batch.lines))
+        .collect();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for (batch, lines) in views.iter().enumerate() {
+        for row in 0..network.edges[batch].ids.len() {
+            let found = candidates.len();
+            let mut last = 0;
+            for (vertex, place) in runs(lines, row, place_size) {
+                last = vertex;
+                if crowded.contains(fingerprint(&place)) {
+                    candidates.push(Candidate {
+                        batch: batch as u32,
+                        row: row as u32,
+                        vertex: vertex as u32,
+                        between: vertex > 0,
+                        place: 0,
+                    });
+                }
+            }
+            // the last run of vertices is the end of the line
+            if let Some(end) = candidates[found..]
+                .last_mut()
+                .filter(|end| end.vertex as usize == last)
+            {
+                end.between = false;
+            }
+        }
+    }
+    drop(crowded);
+
+    // count the visits to each of those places exactly, and find the node at each
+    let mut place_of: HashMap<Place, u32, BuildHasherDefault<PlaceHasher>> =
+        HashMap::with_capacity_and_hasher(candidates.len() / 2, Default::default());
+    let mut seen: Vec<Seen> = Vec::new();
+    for candidate in &mut candidates {
+        let lines = &views[candidate.batch as usize];
+        let vertex = lines.vertex(candidate.row as usize, candidate.vertex as usize);
+        let place = *place_of
+            .entry(geometry::place_key(&vertex[..place_size]))
+            .or_insert_with(|| {
+                seen.push(Seen::default());
+                (seen.len() - 1) as u32
+            });
+        candidate.place = place;
+        let at = &mut seen[place as usize];
+        at.visits = at.visits.saturating_add(1).min(2);
+    }
     for batch in &network.nodes {
         for (row, id) in batch.ids.values().iter().enumerate() {
             let at = geometry::place_key(&geometry::point(&batch.points, row)[..place_size]);
-            if crowded.contains(&fingerprint(&at)) {
-                let at = seen.entry(at).or_default();
+            if let Some(place) = place_of.get(&at) {
+                let at = &mut seen[*place as usize];
                 at.node = Some(at.node.map_or(*id, |node| node.min(*id)));
             }
         }
     }
-    for batch in &network.edges {
-        let lines = Lines::new(&batch.lines);
-        for row in 0..batch.ids.len() {
-            for (_, at) in runs(&lines, row, place_size) {
-                if crowded.contains(&fingerprint(&at)) {
-                    let at = seen.entry(at).or_default();
-                    at.visits = at.visits.saturating_add(1).min(2);
-                }
-            }
-        }
-    }
+    drop(place_of);
 
     let has_z = geometry::has_z(network.edge_layout.dimension);
     let (mut edge, mut vertex, mut node) = (Vec::new(), Vec::new(), Vec::new());
     let (mut x, mut y, mut z) = (Vec::new(), Vec::new(), Vec::new());
-    for batch in &network.edges {
-        let lines = Lines::new(&batch.lines);
-        for row in 0..batch.ids.len() {
-            let last_run = runs(&lines, row, place_size).last().map(|(first, _)| first);
-            for (first, at) in runs(&lines, row, place_size).skip(1) {
-                if Some(first) == last_run {
-                    break;
-                }
-                if !crowded.contains(&fingerprint(&at)) {
-                    continue;
-                }
-                let found = seen[&at];
-                if found.visits < 2 {
-                    continue;
-                }
-                let numbers = lines.vertex(row, first);
-                edge.push(batch.ids.value(row));
-                vertex.push(first as u32);
-                node.push(found.node);
-                x.push(numbers[0]);
-                y.push(numbers[1]);
-                if has_z {
-                    z.push(numbers[2]);
-                }
-            }
+    for candidate in candidates.iter().filter(|candidate| candidate.between) {
+        let found = seen[candidate.place as usize];
+        if found.visits < 2 {
+            continue;
+        }
+        let (batch, row) = (candidate.batch as usize, candidate.row as usize);
+        let numbers = views[batch].vertex(row, candidate.vertex as usize);
+        edge.push(network.edges[batch].ids.value(row));
+        vertex.push(candidate.vertex);
+        node.push(found.node);
+        x.push(numbers[0]);
+        y.push(numbers[1]);
+        if has_z {
+            z.push(numbers[2]);
         }
     }
 
