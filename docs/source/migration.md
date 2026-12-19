@@ -76,8 +76,9 @@ numbers components from one in order of size.
 
 `snkit.network.match_through_nodes` and `merge_edges_through_nodes` merge
 edges through nodes that join only two edges, on a strict network. `merge_edges`
-still works as before. In place of its `by` option, filter or cut the chains
-that `match_through_nodes` returns before merging them. Attributes are reduced
+still works as before. In place of its `by` option, pass the chains that
+`match_through_nodes` returns through `cut_chains(network, chains, by=[...])`
+before merging them. Attributes are reduced
 by a rule for each column, given as `reducers={"column": "rule"}`.
 
 `snkit.network.match_near_nodes` and `merge_nodes` merge nodes that are within

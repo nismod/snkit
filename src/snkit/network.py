@@ -620,7 +620,7 @@ def match_through_nodes(network: Network) -> Any:
 
     Each row is one merge. Filter the rows, or change them, and give them to
     `merge_edges_through_nodes`. To stop a merge where an attribute changes,
-    cut the lists of a row there: see the example.
+    use `cut_chains`.
 
     Parameters
     ----------
@@ -645,27 +645,134 @@ def match_through_nodes(network: Network) -> Any:
     >>> merge_edges_through_nodes(network, chains)
     <snkit.Network: 2 nodes, 1 edges, strict>
 
-    To merge only edges with the same number of lanes, keep the nodes where
-    the edges on both sides agree, and cut each chain at the others:
+    To merge only edges that agree in some columns, cut the chains with
+    `cut_chains` first:
 
-    >>> lanes = dict(zip(network.edges.id, network.edges.lanes))
-    >>> cut = []
-    >>> for chain in chains.to_pylist():
-    ...     nodes, edges = [], chain["edges"][:1]
-    ...     for node, edge in zip(chain["nodes"], chain["edges"][1:]):
-    ...         if lanes[edge] != lanes[edges[-1]]:
-    ...             cut.append({"nodes": nodes, "edges": edges})
-    ...             nodes, edges = [], [edge]
-    ...         else:
-    ...             nodes, edges = nodes + [node], edges + [edge]
-    ...     cut.append({"nodes": nodes, "edges": edges})
-    >>> cut = [chain for chain in cut if chain["nodes"]]
-    >>> cut
+    >>> cut = cut_chains(network, chains, by=["lanes"])
+    >>> cut.to_pylist()
     [{'nodes': [1], 'edges': [0, 1]}]
-    >>> merge_edges_through_nodes(network, pandas.DataFrame(cut))
+    >>> merge_edges_through_nodes(network, cut)
     <snkit.Network: 3 nodes, 2 edges, strict>
     """
     return _arrow.from_stream(_strict_core(network, "finding chains of edges").through_nodes())
+
+
+def cut_chains(network: Network, chains: Any, by: List[str]) -> Any:
+    """Cut chains of edges wherever the edges differ in some columns, as a ``pyarrow.Table``.
+
+    This takes the table that `match_through_nodes` returns, or any table of
+    that form, and returns one of the same form for
+    `merge_edges_through_nodes`. Each chain is cut between two edges that
+    follow one another if they differ in any column named in ``by``, so that
+    every chain that is left has one value in each of those columns. The node
+    at a cut is left out, so it stays in the network. A part with only one
+    edge is not a chain and is left out too.
+
+    Two values are the same if they are equal, or are both missing.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    chains : Arrow table or pandas.DataFrame
+        A row for each chain, with the columns ``nodes`` and ``edges``, as
+        `match_through_nodes` gives them. Other columns are left out of the
+        result, since a row may become several.
+    by : list of str
+        The names of columns of the edges.
+
+    Returns
+    -------
+    pyarrow.Table
+        The chains, with the columns ``nodes`` and ``edges``, in the order
+        given, and the parts of each chain in order along it.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, a column is not a column of the edges,
+        a chain names an edge that does not exist, or a chain does not have
+        one node between each two edges.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoDataFrame(
+    ...     {"highway": ["primary", "primary", "track", "track", "track"], "bridge": [None, None, None, "yes", None]},
+    ...     geometry=[LineString([(i, 0), (i + 1, 0)]) for i in range(5)],
+    ... )
+    >>> network = from_lines(lines)
+    >>> chains = match_through_nodes(network)
+    >>> chains.to_pylist()
+    [{'nodes': [1, 2, 3, 4], 'edges': [0, 1, 2, 3, 4]}]
+    >>> cut_chains(network, chains, by=["highway"]).to_pylist()
+    [{'nodes': [1], 'edges': [0, 1]}, {'nodes': [3, 4], 'edges': [2, 3, 4]}]
+    >>> cut_chains(network, chains, by=["highway", "bridge"]).to_pylist()
+    [{'nodes': [1], 'edges': [0, 1]}]
+    """
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    core = _strict_core(network, "cutting chains")
+    edges = _arrow.from_stream(core.edges())
+    missing = [name for name in by if name not in edges.schema.names]
+    if missing:
+        raise ValueError(f"the chains cannot be cut: {missing} are not columns of the edges")
+    chains = _arrow.plain_table(chains)
+    ids = pa.list_(pa.uint64())
+    try:
+        chain_nodes = chains["nodes"].cast(ids).combine_chunks()
+        chain_edges = chains["edges"].cast(ids).combine_chunks()
+    except (KeyError, pa.ArrowInvalid, pa.ArrowNotImplementedError) as error:
+        raise ValueError("the chains cannot be cut: 'nodes' and 'edges' must be lists of whole numbers") from error
+    if chain_nodes.null_count or chain_edges.null_count:
+        raise ValueError("the chains cannot be cut: a row has a null list of nodes or edges")
+
+    # the edges of every chain, one after another, and where each chain starts among them
+    along = chain_edges.flatten()
+    lengths = pc.list_value_length(chain_edges).to_numpy(zero_copy_only=False).astype(np.int64)
+    if not np.array_equal(pc.list_value_length(chain_nodes).to_numpy(zero_copy_only=False) + 1, lengths):
+        raise ValueError("the chains cannot be cut: a row does not have one node between each two edges")
+    starts = np.zeros(len(along), dtype=bool)
+    starts[(np.cumsum(lengths) - lengths)[lengths > 0]] = True
+    rows = pc.index_in(along, value_set=edges["id"].combine_chunks())
+    if rows.null_count:
+        raise ValueError("the chains cannot be cut: a row names an edge that is not the id of an edge")
+
+    # an edge starts a new chain if it differs from the edge before it
+    cut = starts.copy()
+    for name in by:
+        column = edges[name].combine_chunks()
+        if pa.types.is_dictionary(column.type):
+            column = column.cast(column.type.value_type)
+        try:
+            values = pc.dictionary_encode(column).indices
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError) as error:
+            raise ValueError(
+                f"the chains cannot be cut: the values of '{name}' ({column.type}) cannot be compared"
+            ) from error
+        # a missing value has a number of its own, so that two of them are the same
+        codes = pc.fill_null(pc.take(values, rows), -1).to_numpy(zero_copy_only=False)
+        cut[1:] |= codes[1:] != codes[:-1]
+
+    # number the parts, and keep those of two or more edges
+    part = np.cumsum(cut) - 1
+    sizes = np.bincount(part, minlength=int(cut.sum()))
+    kept = sizes >= 2
+    kept_sizes = sizes[kept].astype(np.int32)
+    # the node before each edge that does not start a chain: it stays if the edge does not start a part
+    joined = ~cut[~starts]
+
+    def lists(values: Any, counts: Any) -> Any:
+        offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int32)
+        return pa.ListArray.from_arrays(pa.array(offsets, pa.int32()), values)
+
+    return pa.table(
+        {
+            "nodes": lists(chain_nodes.flatten().filter(pa.array(joined)), kept_sizes - 1),
+            "edges": lists(along.filter(pa.array(kept[part])), kept_sizes),
+        }
+    )
 
 
 def _rules(reducers: Optional[Dict[str, str]]) -> List[Tuple[str, str]]:

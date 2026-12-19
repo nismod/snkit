@@ -20,6 +20,7 @@ from shapely.geometry import LineString
 
 import snkit
 from snkit.network import (
+    cut_chains,
     from_lines,
     label_components,
     match_through_nodes,
@@ -163,6 +164,63 @@ def test_merge_keeps_every_segment_and_reduces_attributes(lines, directed, optio
     # merging every chain leaves none
     if all(keep):
         assert match_through_nodes(merged).num_rows == 0
+
+
+def cut_by_hand(chains, values):
+    """Cut each chain between edges with different values, one edge at a time."""
+    found = []
+    for chain in chains:
+        nodes, edges = [], chain["edges"][:1]
+        for node, edge in zip(chain["nodes"], chain["edges"][1:]):
+            if values[edge] != values[edges[-1]]:
+                found.append({"nodes": nodes, "edges": edges})
+                nodes, edges = [], [edge]
+            else:
+                nodes, edges = nodes + [node], edges + [edge]
+        found.append({"nodes": nodes, "edges": edges})
+    return [chain for chain in found if chain["nodes"]]
+
+
+@given(some_lines(), st.booleans(), st.lists(st.sampled_from(["lanes", "bridge"]), max_size=2, unique=True))
+def test_cut_chains_agrees_with_cutting_by_hand(lines, directed, by):
+    network = from_lines(lines, directed=directed)
+    chains = match_through_nodes(network)
+    edges = network.edges
+    # a missing value is the same as another missing value
+    values = {
+        edge: tuple("none" if pandas.isna(value) else value for value in row)
+        for edge, row in zip(edges.id.tolist(), edges[by].itertuples(index=False))
+    }
+    cut = cut_chains(network, chains, by=by)
+    assert cut.column_names == ["nodes", "edges"]
+    assert cut.to_pylist() == cut_by_hand(chains.to_pylist(), values)
+    if not by:
+        assert cut.to_pylist() == chains.to_pylist()
+
+    # every merged edge then has one value in each column
+    merged = merge_edges_through_nodes(network, cut, reducers={name: "set" for name in by})
+    assert merged.is_strict
+    for name in by:
+        assert all(len(found) <= 1 for found in merged.edges_arrow[name].to_pylist())
+    # and no two edges that are left to merge agree in every column
+    plain = merge_edges_through_nodes(network, cut)
+    assert cut_chains(plain, match_through_nodes(plain), by=by).num_rows == 0
+
+
+def test_cut_chains_refusals():
+    network = road()
+    chains = match_through_nodes(network)
+    with pytest.raises(ValueError, match="are not columns of the edges"):
+        cut_chains(network, chains, by=["speed"])
+    with pytest.raises(ValueError, match="names an edge that is not the id of an edge"):
+        cut_chains(network, pandas.DataFrame({"nodes": [[1]], "edges": [[0, 9]]}), by=["way"])
+    with pytest.raises(ValueError, match="one node between each two edges"):
+        cut_chains(network, pandas.DataFrame({"nodes": [[1, 2]], "edges": [[0, 1]]}), by=["way"])
+    with pytest.raises(ValueError, match="must be lists of whole numbers"):
+        cut_chains(network, pandas.DataFrame({"nodes": [1], "edges": [0]}), by=["way"])
+    assert cut_chains(network, chains.slice(0, 0), by=["way"]).num_rows == 0
+    # every way differs, so nothing is left to merge
+    assert cut_chains(network, chains, by=["way"]).num_rows == 0
 
 
 def road():

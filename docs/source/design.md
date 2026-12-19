@@ -161,10 +161,13 @@ unless all fit. It reads the rows as given and holds no state between them.
 Matchers are named `match_` and the kind. Each edit has a companion that
 returns its problems as a table.
 
-A matcher takes no option to leave candidates out by attribute. To merge
-edges only where a column agrees, the caller cuts the chains where it
-changes, which is a few lines on the lists. If that proves common, a filter
-can be pushed down into the matcher later.
+A matcher takes no option to leave candidates out by attribute. That is the
+work of a filter: a function that takes a match and returns a match of the
+same kind. `cut_chains` is the first. It cuts each chain of edges wherever
+two edges that follow one another differ in the columns named, with two
+missing values counted as the same, so that edges merge only where they are
+the same kind of road. A filter is ordinary table code and lives in Python.
+If one proves slow at scale it can be pushed down into its matcher.
 
 ### Directed networks
 
