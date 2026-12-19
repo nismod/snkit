@@ -24,7 +24,7 @@ dependencies = ["geopandas>=1.0", "numpy", "pandas", "pyarrow>=15", "shapely>=2.
 
 [project.optional-dependencies]
 dev = ["hypothesis", "maturin>=1.5,<2", "mypy", "nbstripout", "pre-commit", "pytest", "pytest-cov", "ruff"]
-docs = ["myst-parser", "sphinx"]
+docs = ["matplotlib", "myst-parser", "sphinx", "sphinx-gallery"]
 networkx = ["networkx>=3.0"]
 igraph = ["python-igraph>=1.0"]
 

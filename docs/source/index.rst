@@ -78,6 +78,7 @@ Contents
    :maxdepth: 2
 
    Getting Started <getting_started>
+   Gallery <gallery/index>
    Design for 2.0 <design>
    Migrating from snkit 1 <migration>
 

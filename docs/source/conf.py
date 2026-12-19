@@ -69,7 +69,24 @@ extensions = [
     "sphinx.ext.napoleon",
     "sphinx.ext.viewcode",
     "myst_parser",
+    "sphinx_gallery.gen_gallery",
 ]
+
+# The gallery is made by running the scripts in docs/gallery when the
+# documentation is built. Nothing it makes is kept in the repository.
+gallery_scripts = os.path.join(__location__, "..", "gallery")
+sys.path.insert(0, gallery_scripts)
+sphinx_gallery_conf = {
+    "examples_dirs": gallery_scripts,
+    "gallery_dirs": "gallery",
+    "filename_pattern": r"/plot_",
+    "ignore_pattern": r"draw\.py",
+    "within_subsection_order": "FileNameSortKey",
+    "download_all_examples": False,
+    "remove_config_comments": True,
+    # a script that fails stops the build
+    "abort_on_example_error": True,
+}
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ["_templates"]
