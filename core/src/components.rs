@@ -18,14 +18,16 @@ pub(crate) fn find(parent: &mut [usize], mut node: usize) -> usize {
     node
 }
 
-/// For each node, by its position, the lowest id of the nodes it is connected to.
-fn labels(graph: &Graph) -> Vec<u64> {
-    let count = graph.node_ids.len();
+/// For each node, by its position, the lowest of the names of the nodes it
+/// is connected to. `names` has a name for each node, and each pair is the
+/// positions of two nodes that are joined.
+pub(crate) fn lowest(names: Vec<u64>, pairs: impl Iterator<Item = (usize, usize)>) -> Vec<u64> {
+    let count = names.len();
     let mut parent: Vec<usize> = (0..count).collect();
     let mut size = vec![1usize; count];
-    let mut lowest = graph.node_ids.clone();
-    for (from, to) in graph.from.iter().zip(&graph.to) {
-        let (a, b) = (find(&mut parent, *from), find(&mut parent, *to));
+    let mut lowest = names;
+    for (from, to) in pairs {
+        let (a, b) = (find(&mut parent, from), find(&mut parent, to));
         if a == b {
             continue;
         }
@@ -35,6 +37,23 @@ fn labels(graph: &Graph) -> Vec<u64> {
         lowest[large] = lowest[large].min(lowest[small]);
     }
     (0..count).map(|node| lowest[find(&mut parent, node)]).collect()
+}
+
+/// For each of `count` nodes, the lowest position of the nodes it is
+/// connected to, given the positions of the two nodes of each edge. This
+/// needs no network: only which nodes each edge joins.
+pub fn component_of_each(count: usize, from: &[u64], to: &[u64]) -> Result<Vec<u64>, String> {
+    if from.len() != to.len() {
+        return Err("each edge needs two nodes".to_string());
+    }
+    if from.iter().chain(to).any(|node| *node >= count as u64) {
+        return Err(format!("an edge names a node beyond the {count} there are"));
+    }
+    let pairs = from
+        .iter()
+        .zip(to)
+        .map(|(from, to)| (*from as usize, *to as usize));
+    Ok(lowest((0..count as u64).collect(), pairs))
 }
 
 /// Add a column that labels the connected component of each node and edge.
@@ -52,7 +71,8 @@ pub(crate) fn label(network: &Network, column: &str, problems: &mut Problems) ->
         return None;
     }
     let graph = Graph::new(network);
-    let labels = labels(&graph);
+    let pairs = graph.from.iter().copied().zip(graph.to.iter().copied());
+    let labels = lowest(graph.node_ids.clone(), pairs);
     let field = Field::new(column, DataType::UInt64, false);
 
     let mut start = 0;

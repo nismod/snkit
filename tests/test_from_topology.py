@@ -105,10 +105,8 @@ def test_a_network_from_snkit_1_becomes_strict():
     )
     old = add_topology(add_ids(add_endpoints(snkit.Network(edges=lines))))
     assert old.nodes.id.tolist()[0] == "node_0"
-    # add_endpoints makes nodes with no coordinate reference system, which a strict network refuses
-    with pytest.raises(ValueError, match="different coordinate reference systems"):
-        from_topology(old.nodes, old.edges)
-    old.set_crs(lines.crs)
+    # the nodes that add_endpoints makes have the coordinate reference system of the edges
+    assert old.nodes.crs == lines.crs
     network = from_topology(old.nodes, old.edges)
     assert network.is_strict
     edges = network.edges

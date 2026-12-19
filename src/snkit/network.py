@@ -14,6 +14,7 @@ import geopandas
 import numpy as np
 import numpy.typing as npt
 import pandas
+import pyarrow as pa
 import pyproj
 import shapely.errors
 
@@ -1284,7 +1285,11 @@ def get_endpoints(network: Network) -> GeoDataFrame:
             endpoints.append(end)
 
     # create dataframe to match the nodes geometry column name
-    return matching_gdf_from_geoms(net_nodes, endpoints)
+    found = matching_gdf_from_geoms(net_nodes, endpoints)
+    if found.crs is None and net_edges.crs is not None:
+        # nodes with no coordinate reference system take that of the edges they are the ends of
+        found = found.set_crs(net_edges.crs)
+    return found
 
 
 def add_endpoints(network: Network) -> Network:
@@ -1292,6 +1297,8 @@ def add_endpoints(network: Network) -> Network:
     net_nodes = network.nodes
     net_edges = network.edges
     endpoints = get_endpoints(network)
+    if net_nodes.crs is None and endpoints.crs is not None:
+        net_nodes = net_nodes.set_crs(endpoints.crs)
     nodes = concat_dedup([net_nodes, endpoints])
 
     return Network(nodes=nodes, edges=net_edges)
@@ -2089,38 +2096,53 @@ def to_igraph(network: Network, directed: bool = False, weight_col: Optional[str
     return g
 
 
+def _components(nodes: GeoDataFrame, edges: GeoDataFrame) -> Tuple[Any, Any, npt.NDArray[np.int64]]:
+    """Find the connected components of nodes and edges that name them by id.
+
+    Returns the ids, with those that only edges name after those of the
+    nodes; the place among those ids of each node, each ``from_id`` and each
+    ``to_id``, one after another; and for each id, the number of its
+    component, from zero, with the largest component first. Components of
+    one size are in the order of their first id.
+    """
+    named = pandas.concat([nodes["id"], edges["from_id"], edges["to_id"]], ignore_index=True)
+    if named.isna().any():
+        raise ValueError("ids must not be missing: found a missing id, from_id or to_id")
+    codes, ids = pandas.factorize(named)
+    ends = codes[len(nodes) :].astype("uint64")
+    table = pa.table({"from": ends[: len(edges)], "to": ends[len(edges) :]})
+    found = _arrow.from_stream(_core.component_of_each(len(ids), table))
+    lowest = found["component"].to_numpy()
+    # number the components by size, largest first, and then by where each starts
+    starts, sizes = np.unique(lowest, return_counts=True)
+    order = np.lexsort((starts, -sizes))
+    number = np.empty(len(ids), dtype=np.int64)
+    number[starts[order]] = np.arange(len(starts))
+    return ids, codes, number[lowest]
+
+
 def get_connected_components(network: Network) -> List[Set[Any]]:
-    """Get connected components within network and id to each individual graph"""
-    if not USE_NX:
-        raise ImportError("No module named networkx")
-    else:
-        G = to_networkx(network)
-        return sorted(nx.connected_components(G), key=len, reverse=True)
+    """Get the connected components of a network, as sets of node ids, largest first"""
+    ids, _, component = _components(network.nodes, network.edges)
+    if len(ids) == 0:
+        return []
+    parts: List[Set[Any]] = [set() for _ in range(int(component.max()) + 1)]
+    for node, part in zip(ids.tolist(), component.tolist()):
+        parts[part].add(node)
+    return parts
 
 
 def add_component_ids(network: Network, id_col: str = "component_id") -> Network:
-    """Add column of connected component IDs to network edges and nodes"""
+    """Add column of connected component IDs to network edges and nodes
 
-    # get connected components in descending size order
-    net_nodes = network.nodes
-    net_edges = network.edges
-    connected_parts = get_connected_components(network)
-
-    # init id_col
-    edges = net_edges
-    nodes = net_nodes
-    edges[id_col] = 0
-    nodes[id_col] = 0
-
-    # add unique id for each graph component
-    for count, part in enumerate(connected_parts):
-        # edges
-        edge_mask = edges.from_id.isin(part).values
-        edges.loc[edge_mask, id_col] = count + 1
-
-        # nodes
-        node_mask = nodes.id.isin(part).values
-        nodes.loc[node_mask, id_col] = count + 1
+    Components are numbered from one, in descending order of how many nodes
+    they have.
+    """
+    nodes = network.nodes
+    edges = network.edges
+    _, codes, component = _components(nodes, edges)
+    nodes[id_col] = component[codes[: len(nodes)]] + 1
+    edges[id_col] = component[codes[len(nodes) : len(nodes) + len(edges)]] + 1
 
     network.edges = edges
     network.nodes = nodes

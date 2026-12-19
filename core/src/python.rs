@@ -5,11 +5,14 @@
 
 use std::ffi::CStr;
 
+use arrow::array::{Array, ArrayRef, UInt64Array};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
+use std::sync::Arc;
 
 use crate::network::Network;
 use crate::problems::Problems;
@@ -323,11 +326,51 @@ fn get_threads() -> usize {
     crate::threads::threads()
 }
 
+/// For each of `count` nodes, the lowest position of the nodes it is connected to, as an Arrow C
+/// stream capsule with one column, `component`. `ends` is a table with the unsigned columns
+/// `from` and `to`: the positions of the two nodes of each edge.
+#[pyfunction]
+fn component_of_each<'py>(
+    py: Python<'py>,
+    count: usize,
+    ends: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyCapsule>> {
+    let ends = table_from(ends)?;
+    let column = |name: &str| -> PyResult<Vec<u64>> {
+        let index = ends.schema().index_of(name);
+        let index = index.map_err(|_| PyValueError::new_err(format!("no '{name}' column")))?;
+        let mut values = Vec::with_capacity(ends.num_rows());
+        for batch in ends.batches() {
+            let numbers = batch.column(index).as_any().downcast_ref::<UInt64Array>();
+            let numbers = numbers.filter(|numbers| numbers.null_count() == 0);
+            let numbers = numbers.ok_or_else(|| {
+                PyValueError::new_err(format!("'{name}' must be unsigned 64-bit integers, none null"))
+            })?;
+            values.extend_from_slice(numbers.values());
+        }
+        Ok(values)
+    };
+    let (from, to) = (column("from")?, column("to")?);
+    let found = py
+        .detach(|| crate::components::component_of_each(count, &from, &to))
+        .map_err(PyValueError::new_err)?;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "component",
+        DataType::UInt64,
+        false,
+    )]));
+    let columns: Vec<ArrayRef> = vec![Arc::new(UInt64Array::from(found))];
+    let batch =
+        RecordBatch::try_new(schema, columns).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    stream(py, &Table::from_batch(batch))
+}
+
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyNetwork>()?;
     module.add_function(wrap_pyfunction!(set_threads, module)?)?;
     module.add_function(wrap_pyfunction!(get_threads, module)?)?;
+    module.add_function(wrap_pyfunction!(component_of_each, module)?)?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

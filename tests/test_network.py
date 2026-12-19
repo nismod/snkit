@@ -202,8 +202,8 @@ def test_optional_graph_backends_raise_clear_errors(monkeypatch):
     monkeypatch.setattr(network, "USE_NX", False)
     with pytest.raises(ImportError, match="networkx"):
         network.to_networkx(_graph_network())
-    with pytest.raises(ImportError, match="networkx"):
-        network.get_connected_components(_graph_network())
+    # components are found without networkx
+    assert len(network.get_connected_components(_graph_network())) >= 1
 
     monkeypatch.setattr(network, "USE_IGRAPH", False)
     with pytest.raises(ImportError, match="igraph"):

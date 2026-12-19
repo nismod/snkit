@@ -68,13 +68,10 @@ unsigned 64-bit integers.
 `snkit.network.from_topology` makes a strict network from nodes and edges that
 already have IDs of any type, such as a network made by the functions of snkit
 1. It numbers the nodes and edges by row and keeps the IDs they had in
-`source_id`, `source_from_id` and `source_to_id`. The nodes and edges must have
-the same coordinate reference system. `add_endpoints` makes nodes with none, so
-call `network.set_crs(...)` first:
+`source_id`, `source_from_id` and `source_to_id`:
 
 ```python
 network = add_topology(add_ids(add_endpoints(snkit.Network(edges=lines))))
-network.set_crs(lines.crs)
 strict = snkit.network.from_topology(network.nodes, network.edges)
 ```
 
@@ -104,6 +101,16 @@ snkit 1 do not read the setting, and the networks they return are undirected.
 The new operations run on several threads. `snkit.set_threads(n)` or the
 environment variable `SNKIT_THREADS` lowers the number. This is separate from
 `SNKIT_PROCESSES`, which the functions of snkit 1 still read.
+
+## Changes to functions from snkit 1
+
+- `add_endpoints` and `get_endpoints` give the new nodes the coordinate
+  reference system of the edges when the nodes have none. Before, nodes made
+  from edges alone had no coordinate reference system.
+- `add_component_ids` and `get_connected_components` no longer need networkx,
+  and are much faster on networks with many components. Their results are the
+  same: components are numbered from one, largest first. A missing `id`,
+  `from_id` or `to_id` is now an error.
 
 ## Arrow and GeoParquet
 

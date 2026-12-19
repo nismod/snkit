@@ -10,10 +10,10 @@ import pytest
 from helpers import arrow_options, assert_same_frame, to_arrow
 from hypothesis import given
 from hypothesis import strategies as st
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 
 import snkit
-from snkit.network import from_lines, label_components
+from snkit.network import add_component_ids, from_lines, get_connected_components, label_components
 
 corner = st.tuples(st.integers(0, 4).map(float), st.integers(0, 4).map(float))
 
@@ -71,3 +71,50 @@ def test_refusals():
     loose = snkit.Network(network.nodes, network.edges)
     with pytest.raises(ValueError, match="needs a strict network"):
         label_components(loose)
+
+
+# The functions of snkit 1: numbered from one by size, as networkx finds them.
+
+
+@st.composite
+def loose_network(draw):
+    """Nodes and edges with text ids, some repeated, and some edges that name ids the nodes do not have."""
+    count = draw(st.integers(0, 8))
+    ids = [f"n{draw(st.integers(0, 9))}" for _ in range(count)]
+    pool = ids + ["x1", "x2"]
+    ends = draw(st.lists(st.tuples(st.sampled_from(pool), st.sampled_from(pool)), max_size=8))
+    nodes = geopandas.GeoDataFrame({"id": ids}, geometry=[Point(i, 0) for i in range(count)])
+    edges = geopandas.GeoDataFrame(
+        {"from_id": [a for a, _ in ends], "to_id": [b for _, b in ends]},
+        geometry=[LineString([(0, 0), (1, 1)])] * len(ends),
+    )
+    return snkit.Network(nodes, edges)
+
+
+def components_by_networkx(network):
+    """The components as snkit 1 found them: by networkx, largest first."""
+    graph = networkx.Graph()
+    graph.add_nodes_from(network.nodes.id.to_list())
+    graph.add_edges_from(zip(network.edges.from_id, network.edges.to_id))
+    return sorted(networkx.connected_components(graph), key=len, reverse=True)
+
+
+@given(loose_network())
+def test_snkit_1_components_are_as_networkx_finds_them(network):
+    expected = components_by_networkx(network)
+    assert get_connected_components(network) == expected
+
+    nodes, edges = network.nodes, network.edges
+    number = {node: at + 1 for at, part in enumerate(expected) for node in part}
+    labelled = add_component_ids(network)
+    assert labelled is network
+    assert labelled.nodes.component_id.tolist() == [number[node] for node in nodes.id]
+    assert labelled.edges.component_id.tolist() == [number[node] for node in edges.from_id]
+    assert str(labelled.nodes.component_id.dtype) == "int64"
+
+
+def test_snkit_1_components_refuse_missing_ids():
+    nodes = geopandas.GeoDataFrame({"id": ["a", None]}, geometry=[Point(0, 0), Point(1, 0)])
+    edges = geopandas.GeoDataFrame({"from_id": ["a"], "to_id": ["a"]}, geometry=[LineString([(0, 0), (1, 0)])])
+    with pytest.raises(ValueError, match="ids must not be missing"):
+        add_component_ids(snkit.Network(nodes, edges))

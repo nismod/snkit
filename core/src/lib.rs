@@ -24,6 +24,7 @@ mod table;
 mod threads;
 mod topology;
 
+pub use components::component_of_each;
 pub use network::Network;
 pub use problems::Problems;
 pub use table::Table;
