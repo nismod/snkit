@@ -3,7 +3,8 @@
 //! [`shared_vertices`] finds the vertices. [`split_at_vertices`] splits the
 //! edges at the vertices it is given, and does not search.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use arrow::array::{new_null_array, ArrayRef, Float64Array, UInt32Array, UInt64Array};
@@ -41,6 +42,69 @@ struct Seen {
     node: Option<u64>,
 }
 
+/// A number for a place, well mixed: equal places have equal numbers, and
+/// other places almost never do.
+fn fingerprint(place: &Place) -> u64 {
+    let mut mixed = 0u64;
+    for part in place {
+        mixed ^= part;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+    }
+    mixed
+}
+
+/// A hasher for numbers that are already well mixed, which uses them as they are.
+#[derive(Default)]
+struct Mixed(u64);
+
+impl Hasher for Mixed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only fingerprints are hashed")
+    }
+
+    fn write_u64(&mut self, number: u64) {
+        self.0 = number;
+    }
+}
+
+type Fingerprints = HashSet<u64, BuildHasherDefault<Mixed>>;
+
+/// The fingerprints of the places that edges visit more than once.
+///
+/// Most vertices are at a place that nothing else visits. Sorting one number
+/// for each vertex finds the few places that may be shared, without holding
+/// every place in a map. Two places can have one fingerprint, so a place
+/// found here is only a candidate, to be counted exactly.
+fn crowded(network: &Network, place_size: usize) -> Fingerprints {
+    let mut visits: Vec<u64> = Vec::new();
+    for batch in &network.edges {
+        let lines = Lines::new(&batch.lines);
+        visits.reserve(numbers_of(&batch.lines) / lines.size);
+        for row in 0..batch.ids.len() {
+            visits.extend(runs(&lines, row, place_size).map(|(_, at)| fingerprint(&at)));
+        }
+    }
+    visits.sort_unstable();
+    let mut crowded = Fingerprints::default();
+    for pair in visits.windows(2) {
+        if pair[0] == pair[1] {
+            crowded.insert(pair[0]);
+        }
+    }
+    crowded
+}
+
+/// How many numbers the coordinates of some lines have.
+fn numbers_of(lines: &geoarrow_array::array::LineStringArray) -> usize {
+    geometry::numbers(lines.coords()).len()
+}
+
 /// Find the vertices along edges that are at the same place as a vertex of
 /// another edge, or as another vertex of the same edge.
 ///
@@ -49,21 +113,28 @@ struct Seen {
 /// of the edge, from zero; `node`, the id of the node already at that place,
 /// or null; and its coordinates `x`, `y` and, if the edges have it, `z`.
 pub(crate) fn shared_vertices(network: &Network) -> Table {
-    let mut seen: HashMap<Place, Seen> = HashMap::new();
     let place_size = geometry::place(network.edge_layout.dimension).size();
+    let crowded = crowded(network, place_size);
+
+    // what is at each place that may be shared: these are few beside all the places there are
+    let mut seen: HashMap<Place, Seen> = HashMap::new();
     for batch in &network.nodes {
         for (row, id) in batch.ids.values().iter().enumerate() {
             let at = geometry::place_key(&geometry::point(&batch.points, row)[..place_size]);
-            let at = seen.entry(at).or_default();
-            at.node = Some(at.node.map_or(*id, |node| node.min(*id)));
+            if crowded.contains(&fingerprint(&at)) {
+                let at = seen.entry(at).or_default();
+                at.node = Some(at.node.map_or(*id, |node| node.min(*id)));
+            }
         }
     }
     for batch in &network.edges {
         let lines = Lines::new(&batch.lines);
         for row in 0..batch.ids.len() {
             for (_, at) in runs(&lines, row, place_size) {
-                let at = seen.entry(at).or_default();
-                at.visits = at.visits.saturating_add(1).min(2);
+                if crowded.contains(&fingerprint(&at)) {
+                    let at = seen.entry(at).or_default();
+                    at.visits = at.visits.saturating_add(1).min(2);
+                }
             }
         }
     }
@@ -78,6 +149,9 @@ pub(crate) fn shared_vertices(network: &Network) -> Table {
             for (first, at) in runs(&lines, row, place_size).skip(1) {
                 if Some(first) == last_run {
                     break;
+                }
+                if !crowded.contains(&fingerprint(&at)) {
+                    continue;
                 }
                 let found = seen[&at];
                 if found.visits < 2 {

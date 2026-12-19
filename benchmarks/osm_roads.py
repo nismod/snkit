@@ -77,14 +77,34 @@ def read(path, where):
     return table.select(["osm_id", *TAGS, geometry]), geometry
 
 
+def is_multi_part(shapes):
+    """Whether each WKB value of an Arrow binary array is a multi-part line, read from its first five bytes."""
+    shapes = shapes.cast(pa.large_binary())
+    offsets = np.frombuffer(shapes.buffers()[1], dtype=np.int64)[shapes.offset : shapes.offset + len(shapes)]
+    data = np.frombuffer(shapes.buffers()[2], dtype=np.uint8)
+    little = data[offsets] == 1
+    # the four bytes after the byte order are the type of geometry, in that byte order
+    code = np.zeros(len(shapes), dtype=np.uint32)
+    for byte in range(4):
+        place = np.where(little, byte, 3 - byte)
+        code |= data[offsets + 1 + place].astype(np.uint32) << np.uint32(8 * byte)
+    # leave out the flags that the extended form of WKB keeps in the highest bits
+    return (code & np.uint32(0x0FFFFFFF)) % 1000 == 5
+
+
 def single_lines(table, geometry):
     """The table with each multi-part line as a row for each of its parts. Other rows are as they were."""
     import shapely
 
-    shapes = shapely.from_wkb(table[geometry].to_numpy(zero_copy_only=False))
-    multi = shapely.get_type_id(shapes) == shapely.GeometryType.MULTILINESTRING
+    multi = np.zeros(table.num_rows, dtype=bool)
+    start = 0
+    for chunk in table[geometry].chunks:
+        if len(chunk) - chunk.null_count == len(chunk):
+            multi[start : start + len(chunk)] = is_multi_part(chunk)
+        start += len(chunk)
     if not multi.any():
         return table, 0
+    shapes = shapely.from_wkb(table[geometry].to_numpy(zero_copy_only=False))
     parts, rows = shapely.get_parts(shapes, return_index=True)
     field = table.schema.field(geometry)
     index = table.schema.get_field_index(geometry)
@@ -121,12 +141,19 @@ def main():
     parser.add_argument("--write", type=Path, metavar="DIR", help="write the network as GeoParquet to this directory")
     args = parser.parse_args()
 
-    times, counts = {}, {}
+    times, counts, memory = {}, {}, {}
+
+    def peak_memory():
+        # ru_maxrss is in kilobytes on Linux and in bytes on macOS
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(peak / (1e6 if sys.platform == "darwin" else 1e3))
 
     def timed(label, function):
         start = perf_counter()
         result = function()
         times[label] = round(perf_counter() - start, 3)
+        # the peak so far, which shows the step that set it
+        memory[label.removesuffix("_s")] = peak_memory()
         return result
 
     lines, geometry = timed("read_s", lambda: read(args.extract, args.where))
@@ -147,10 +174,13 @@ def main():
 
     network = timed("from_lines_s", lambda: from_lines(lines, geometry=geometry, directed=args.directed))
     counts["nodes_from_lines"] = network.nodes_arrow.num_rows
+    # the network has its own copy of the lines
+    lines = None
 
     shared = timed("match_shared_vertices_s", lambda: match_shared_vertices(network))
     network = timed("split_edges_at_vertices_s", lambda: split_edges_at_vertices(network, shared))
     counts["shared_vertices"] = shared.num_rows
+    shared = None
     counts["edges_after_split"] = network.edges_arrow.num_rows
 
     chains = timed("match_through_nodes_s", lambda: match_through_nodes(network))
@@ -177,14 +207,13 @@ def main():
             lambda: network.to_parquet(args.write / "nodes.parquet", args.write / "edges.parquet"),
         )
 
-    # ru_maxrss is in kilobytes on Linux and in bytes on macOS
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     report = {
         "source": str(args.extract),
         "directed": args.directed,
         **counts,
         **times,
-        "peak_memory_mb": round(peak / (1e6 if sys.platform == "darwin" else 1e3)),
+        "peak_memory_mb": peak_memory(),
+        "peak_memory_mb_after": memory,
     }
     print(json.dumps(report, indent=2))
 
