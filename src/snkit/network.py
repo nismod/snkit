@@ -219,8 +219,8 @@ class Network:
         - Each node is a point. Each edge is a line that starts exactly at the
           point of its ``from_id`` node and ends exactly at the point of its
           ``to_id`` node.
-        - Coordinates are finite. Every row of a table has the same
-          dimensions: XY, and optionally Z, M or both.
+        - X, Y and Z are finite, and M is finite or missing. Every row of a
+          table has the same dimensions: XY, and optionally Z, M or both.
         - Z is part of where a point is, so nodes and edges both have Z or
           neither does, and a line meets its nodes in Z as well. M is a
           measure that is kept and never compared.

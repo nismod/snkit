@@ -416,3 +416,81 @@ fn ids_of_any_type_are_numbered_by_row_and_kept() {
         ]
     );
 }
+
+/// Nodes and edges with M: two roads that cross at a vertex of both, at (1, 0).
+fn measured(node_m: f64, vertex_m: f64) -> (Table, Table) {
+    let point = |x: f64, y: f64, m: f64| Some(wkb(1, 3, true, &[x, y, m]));
+    let nodes = table(
+        vec![
+            unsigned_column("id", &[Some(0), Some(1), Some(2), Some(3)]),
+            (
+                geometry_field("geometry", None),
+                binary(vec![
+                    point(0., 0., node_m),
+                    point(2., 0., 7.),
+                    point(1., 1., 8.),
+                    point(1., -1., 9.),
+                ]),
+            ),
+        ],
+        4,
+    );
+    let line = |numbers: &[f64]| Some(wkb(2, 3, true, numbers));
+    let edges = table(
+        vec![
+            unsigned_column("id", &[Some(0), Some(1)]),
+            unsigned_column("from_id", &[Some(0), Some(2)]),
+            unsigned_column("to_id", &[Some(1), Some(3)]),
+            (
+                geometry_field("geometry", None),
+                binary(vec![
+                    line(&[0., 0., 1., 1., 0., vertex_m, 2., 0., 3.]),
+                    line(&[1., 1., 1., 1., 0., 2., 1., -1., 3.]),
+                ]),
+            ),
+        ],
+        2,
+    );
+    (nodes, edges)
+}
+
+#[test]
+fn a_measure_may_be_missing_but_not_infinite() {
+    let (nodes, edges) = measured(f64::NAN, f64::NAN);
+    let network = Network::from_tables(&nodes, &edges).unwrap();
+    assert_strict(&network);
+    // the missing measures are given back as they came
+    let lines: Vec<Vec<f64>> = shapes(&network.edges(true).unwrap())
+        .iter()
+        .map(|wkb| numbers(wkb))
+        .collect();
+    assert!(lines[0][5].is_nan() && lines[0][2] == 1.);
+    assert!(places(&network)[&0][2].is_nan());
+
+    let (nodes, edges) = measured(f64::INFINITY, 2.);
+    assert_eq!(
+        messages(&Network::from_tables(&nodes, &edges)),
+        ["nodes: 1 row with a coordinate that is not finite (0)"]
+    );
+    let (nodes, edges) = measured(5., f64::NEG_INFINITY);
+    assert_eq!(
+        messages(&Network::from_tables(&nodes, &edges)),
+        ["edges: 1 row with a coordinate that is not finite (0)"]
+    );
+}
+
+#[test]
+fn a_new_node_has_no_measure_where_the_nodes_have_one() {
+    let (nodes, edges) = measured(5., 2.);
+    let network = Network::from_tables(&nodes, &edges).unwrap();
+    let split = network
+        .split_edges_at_vertices(&network.shared_vertices())
+        .unwrap();
+    assert_strict(&split);
+    assert_eq!((split.num_nodes(), split.num_edges()), (5, 4));
+    let new = &places(&split)[&4];
+    assert_eq!(new[..2], [1., 0.]);
+    assert!(new[2].is_nan());
+    // the nodes there were keep their measures
+    assert_eq!(places(&split)[&0], [0., 0., 5.]);
+}

@@ -13,7 +13,8 @@
 //!
 //! Coordinates are XY, and may also have Z, M or both. Z is part of where a
 //! vertex is. M is a measure carried with the vertex, and is never part of
-//! where it is.
+//! where it is. X, Y and Z must be finite. M must be finite or missing, and a
+//! missing M is held as a value that is not a number.
 
 use std::sync::Arc;
 
@@ -430,8 +431,19 @@ fn is_wkb(kind: &GeoArrowType) -> bool {
     )
 }
 
-fn finite(numbers: &[f64]) -> bool {
-    numbers.iter().all(|number| number.is_finite())
+/// The M of a vertex that has no measure. It is not a number, as in GEOS.
+pub const NO_MEASURE: f64 = f64::NAN;
+
+/// Whether the numbers of some vertices can be used: X, Y and Z are finite,
+/// and M is finite or missing.
+fn sound(numbers: &[f64], dimension: Dimension) -> bool {
+    if !has_m(dimension) {
+        return numbers.iter().all(|number| number.is_finite());
+    }
+    let size = dimension.size();
+    numbers.chunks_exact(size).all(|vertex| {
+        vertex[..size - 1].iter().all(|number| number.is_finite()) && !vertex[size - 1].is_infinite()
+    })
 }
 
 /// Check the points of one batch. Returns whether each row can be used.
@@ -447,7 +459,7 @@ fn check_points(points: &PointArray, reported: &[bool], mut flaw: impl FnMut(usi
             } else if numbers[0].is_nan() && numbers[1].is_nan() {
                 // an empty point is written with X and Y that are not numbers
                 Some(Flaw::Empty)
-            } else if !finite(numbers) {
+            } else if !sound(numbers, points.coords().dim()) {
                 Some(Flaw::NotFinite)
             } else {
                 None
@@ -474,7 +486,7 @@ fn check_lines(lines: &LineStringArray, reported: &[bool], mut flaw: impl FnMut(
                 match view.vertices(row) {
                     0 => Some(Flaw::Empty),
                     1 => Some(Flaw::OneVertex),
-                    _ if !finite(view.line(row)) => Some(Flaw::NotFinite),
+                    _ if !sound(view.line(row), lines.coords().dim()) => Some(Flaw::NotFinite),
                     _ => None,
                 }
             };

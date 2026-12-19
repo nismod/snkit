@@ -79,8 +79,8 @@ A strict network satisfies these invariants:
 - Every edge names two existing nodes.
 - Each edge is a line that starts and ends exactly at the coordinates of its
   nodes.
-- Coordinates are finite. Every row of a table has the same dimensions: XY,
-  and optionally Z, M or both.
+- X, Y and Z are finite, and M is finite or missing. Every row of a table
+  has the same dimensions: XY, and optionally Z, M or both.
 - Nodes and edges both have Z, or neither does.
 - Both tables share one coordinate reference system (CRS).
 
@@ -286,9 +286,17 @@ to match on X and Y alone, for data with Z partly missing, can be added when
 a dataset needs it.
 
 M is a measure along a line. It is kept on the vertices of edges and never
-says where anything is: it neither joins lines nor keeps them apart, and
-nodes do not carry it. An operation that makes a new vertex, such as a split
-or an intersection, interpolates Z and M for it as recent versions of GEOS do.
+says where anything is: it neither joins lines nor keeps them apart. An
+operation that makes a new vertex, such as a split or an intersection,
+interpolates Z and M for it as recent versions of GEOS do.
+
+A measure may be missing. A missing M is held as a value that is not a number,
+as GEOS holds it, and is the M of anything snkit makes that has nothing to
+measure: a node made by a split or a merge where the nodes have M, and both
+ends of an edge made to link a node to the network. Interpolating between a
+missing measure and any other gives a missing one. An infinite M is refused,
+like an X, Y or Z that is not finite. Because M never says where anything is,
+a missing one cannot break the topology.
 
 Nodes within a tolerance of one another merge into one node at the middle of
 the group, which is the mean of where its nodes are. On a geographic CRS the

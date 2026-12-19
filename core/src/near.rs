@@ -303,6 +303,8 @@ struct Group {
     id: u64,
     /// Where the merged node is put: X and Y, and Z if the nodes have it.
     place: Vec<f64>,
+    /// The numbers of the merged node: its place, and a missing M if the nodes have M.
+    point: Vec<f64>,
     /// The row of the table of groups that lists it.
     row: u64,
 }
@@ -326,12 +328,6 @@ fn read_groups(
         problems.whole(None, "the tolerance must be a number, zero or more");
     }
     let has_z = geometry::has_z(network.node_layout.dimension);
-    if geometry::has_m(network.node_layout.dimension) {
-        problems.whole(
-            Some("nodes"),
-            "the nodes have M coordinates, which a merged node cannot be given: remove M from the nodes",
-        );
-    }
     let nodes = whole_number_lists(groups, "nodes", GROUPS, problems);
     let distances = number_lists(groups, "distances", GROUPS, problems);
     let x = numbers(groups, "x", GROUPS, problems);
@@ -396,6 +392,7 @@ fn read_groups(
                 members,
                 id: *nodes.iter().min().expect("the list is not empty"),
                 place: place.into_iter().flatten().collect(),
+                point: Vec::new(),
                 row: at,
             });
         }
@@ -416,7 +413,13 @@ pub(crate) fn merge_nodes(
 ) -> Option<Network> {
     let read = read_groups(network, groups, tolerance, problems);
     let plan = reduce::plan(&network.node_layout.attributes, reducers, "nodes", problems);
-    let ((groups, moved), plan) = (read?, plan?);
+    let ((mut groups, moved), plan) = (read?, plan?);
+    for group in &mut groups {
+        group.point = group.place.clone();
+        if geometry::has_m(network.node_layout.dimension) {
+            group.point.push(geometry::NO_MEASURE);
+        }
+    }
 
     // the nodes: each group becomes one node, in the row of its node with the lowest id
     let layout = &network.node_layout;
@@ -436,7 +439,7 @@ pub(crate) fn merge_nodes(
                     rows.push(Source::Kept((index, row)));
                 }
                 Some(found) if groups[found.group].id == *id => {
-                    coords.extend_from_slice(&groups[found.group].place);
+                    coords.extend_from_slice(&groups[found.group].point);
                     rows.push(Source::Merged(found.group));
                 }
                 Some(_) => continue,

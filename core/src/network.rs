@@ -60,9 +60,9 @@ pub(crate) struct EdgeBatch {
 /// - Each node is a point. Each edge is a line that starts exactly at the
 ///   point of its `from_id` node and ends exactly at the point of its `to_id`
 ///   node.
-/// - Coordinates are finite. Every row of a table has the same dimensions:
-///   XY, and optionally Z, M or both. Nodes and edges both have Z, or
-///   neither does.
+/// - X, Y and Z are finite, and M is finite or missing. Every row of a
+///   table has the same dimensions: XY, and optionally Z, M or both. Nodes
+///   and edges both have Z, or neither does.
 /// - Nodes and edges have the same coordinate reference system.
 ///
 /// A network is undirected unless it is made directed with

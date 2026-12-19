@@ -324,13 +324,6 @@ fn read_splits(network: &Network, splits: &Table, problems: &mut Problems) -> Op
     }
     asked.sort_unstable_by_key(|cut| (cut.edge, cut.vertex, cut.row));
 
-    if asked.iter().any(|cut| cut.node.is_none()) && geometry::has_m(network.node_layout.dimension) {
-        problems.whole(
-            Some("nodes"),
-            "the nodes have M coordinates, which a new node cannot be given: remove M from the nodes",
-        );
-    }
-
     let place_size = geometry::place(network.edge_layout.dimension).size();
     let node_of = network.node_lookup();
     let node_starts = Starts::new(network.nodes.iter().map(|batch| batch.ids.len()));
@@ -402,6 +395,7 @@ pub(crate) fn split_at_vertices(
     // each edge that is split is replaced by its pieces, and new nodes are made where none is named
     let mut new_node_at: HashMap<Place, u64> = HashMap::new();
     let mut new_node_coords: Vec<f64> = Vec::new();
+    let nodes_have_m = geometry::has_m(network.node_layout.dimension);
     let mut new_node_ids = Vec::new();
     let mut edges = Vec::with_capacity(network.edges.len());
     // the splits are in the order of the edges, so they are read off as the edges go by
@@ -444,6 +438,10 @@ pub(crate) fn split_at_vertices(
                         .or_insert_with(|| {
                             let node = take_id(&mut next_node);
                             new_node_coords.extend_from_slice(numbers);
+                            if nodes_have_m {
+                                // a new node has no measure
+                                new_node_coords.push(geometry::NO_MEASURE);
+                            }
                             new_node_ids.push(node);
                             node
                         })
