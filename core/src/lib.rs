@@ -15,6 +15,7 @@ mod merge;
 mod metric;
 mod near;
 mod network;
+mod nodes;
 mod problems;
 #[cfg(feature = "python")]
 mod python;
@@ -24,6 +25,7 @@ mod strict;
 mod table;
 mod threads;
 mod topology;
+mod vertices;
 
 pub use components::component_of_each;
 pub use network::Network;

@@ -102,6 +102,10 @@ The new operations run on several threads. `snkit.set_threads(n)` or the
 environment variable `SNKIT_THREADS` lowers the number. This is separate from
 `SNKIT_PROCESSES`, which the functions of snkit 1 still read.
 
+`snkit.network.add_nodes` adds points from another table to a strict network as
+nodes, and `add_vertices` adds vertices along the lines of edges without
+splitting them.
+
 ## Changes to functions from snkit 1
 
 - `add_endpoints` and `get_endpoints` give the new nodes the coordinate

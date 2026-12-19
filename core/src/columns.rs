@@ -25,6 +25,10 @@ pub(crate) fn whole_numbers(
         return None;
     };
     let data_type = table.schema().field(index).data_type();
+    if *data_type == DataType::Null {
+        // a column with nothing in it has no type of its own
+        return Some(vec![None; table.num_rows()]);
+    }
     if !data_type.is_integer() {
         problems.whole(
             Some(of),
@@ -128,6 +132,10 @@ pub(crate) fn numbers(
         return None;
     };
     let data_type = table.schema().field(index).data_type();
+    if *data_type == DataType::Null {
+        // a column with nothing in it has no type of its own
+        return Some(vec![None; table.num_rows()]);
+    }
     if !(data_type.is_integer() || data_type.is_floating()) {
         problems.whole(Some(of), format!("'{name}' must be numbers, found {data_type}"));
         return None;

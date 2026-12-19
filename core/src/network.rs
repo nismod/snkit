@@ -12,7 +12,7 @@ use crate::geometry::{self, Dimension, Metadata};
 use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
-use crate::{components, construct, merge, near, split, strict, threads, topology};
+use crate::{components, construct, merge, near, nodes, split, strict, threads, topology, vertices};
 
 /// The names of the columns that hold the topology of a network.
 pub(crate) const ID: &str = "id";
@@ -514,5 +514,50 @@ impl Network {
     ) -> Result<Network, Problems> {
         let mut problems = Problems::new("the nodes cannot be merged");
         near::merge_nodes(self, groups, tolerance, reducers, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Add each of `points` to the network as a node, and return the new
+    /// network, or every problem with the points.
+    ///
+    /// The new nodes come after those there are, in the order given, with new
+    /// ids. Every column of the points other than the geometry is an
+    /// attribute of the nodes. Columns are matched by name: one that both
+    /// have must have one type, and one that only the nodes or only the
+    /// points have is null for the other. Nothing is merged: a point at the
+    /// place of a node is another node.
+    ///
+    /// The points must have the coordinate reference system of the network,
+    /// and Z if and only if its nodes have Z. If the nodes have M and the
+    /// points do not, the new nodes have a missing M. The points are refused
+    /// if they have M and the nodes do not, or have a column named `id`.
+    pub fn add_nodes(&self, points: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the points cannot be added as nodes");
+        nodes::add_nodes(self, points, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Add the vertices listed in `vertices` to the lines of their edges,
+    /// and return the new network, or every problem with the rows.
+    ///
+    /// `vertices` has the columns `edge`, the id of an edge; `segment`, the
+    /// position along its line of the vertex that a segment starts at; and
+    /// `fraction`, from 0 to 1, how far along that segment the new vertex
+    /// goes. Vertices in one segment are added in the order of their
+    /// fractions. The columns `x` and `y`, and `z` if the edges have Z, say
+    /// where to put the vertex. Where they are absent or null, the place is
+    /// worked out from the fraction. A place that is given is used as it is,
+    /// and is not tested for being on the segment, so that two edges can be
+    /// given exactly the same point.
+    ///
+    /// The M of a new vertex, if the edges have M, is worked out from the
+    /// fraction, and is missing if either end of the segment has none. A
+    /// vertex that would be at the place of the vertex before it, or of the
+    /// end of its segment, is not added.
+    ///
+    /// No edge is split and no node is made. Every edge keeps its row, its
+    /// id and its ends. To split an edge at a new vertex, add the same
+    /// vertex to another edge and split where they share it.
+    pub fn add_vertices(&self, vertices: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the vertices cannot be added");
+        vertices::add_vertices(self, vertices, &mut problems).ok_or_else(|| problems.sorted())
     }
 }

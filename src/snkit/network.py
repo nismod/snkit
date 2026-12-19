@@ -1129,6 +1129,162 @@ def merge_nodes_problems(
     return _arrow.from_stream(core.merge_nodes_problems(_arrow.plain_table(groups), float(tolerance), _rules(reducers)))
 
 
+def add_nodes(network: Network, points: Any, geometry: Optional[str] = None) -> Network:
+    """Add points to a network as nodes, and return the new network.
+
+    Use this to bring places from another table, such as stations or ports,
+    into a network before linking them to its edges.
+
+    The new nodes come after those there are, in the order given, with new
+    ``id`` values. Every column of the points is kept on the nodes. Columns
+    are matched by name: a column that both have must have one type, and a
+    column that only the nodes or only the points have is missing for the
+    other. Nothing is merged, so a point at the place of a node is another
+    node.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    points : geopandas.GeoDataFrame, geopandas.GeoSeries or Arrow table
+        Every row must be a point with finite coordinates. The points must
+        have the coordinate reference system of the network, and Z if and
+        only if its nodes have Z. No column may be named ``id``.
+    geometry : str, optional
+        The name of the geometry column of an Arrow table, as for `from_lines`.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict or the points cannot be added. The
+        message lists every problem. `add_nodes_problems` gives the row of
+        each.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString, Point
+    >>> network = from_lines(geopandas.GeoSeries([LineString([(0, 0), (2, 0)])]))
+    >>> stations = geopandas.GeoDataFrame({"name": ["Central"]}, geometry=[Point(1, 1)])
+    >>> with_stations = add_nodes(network, stations)
+    >>> with_stations.nodes.drop(columns="geometry")
+       id     name
+    0   0      NaN
+    1   1      NaN
+    2   2  Central
+    """
+    core = _strict_core(network, "adding nodes")
+    return Network._strict(core.add_nodes(_arrow.to_table(points, geometry)))
+
+
+def add_nodes_problems(network: Network, points: Any, geometry: Optional[str] = None) -> Any:
+    """List every problem that stops `add_nodes` from adding these points, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``points``), ``row`` (the number of the row of the points, from zero)
+    and ``problem``. A problem with the whole table has a null ``row``, and a
+    problem between the points and the network has a null ``table`` as well.
+    The table is empty if the points can be added.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    points : geopandas.GeoDataFrame, geopandas.GeoSeries or Arrow table
+    geometry : str, optional
+        As for `add_nodes`.
+    """
+    core = _strict_core(network, "adding nodes")
+    return _arrow.from_stream(core.add_nodes_problems(_arrow.to_table(points, geometry)))
+
+
+def add_vertices(network: Network, vertices: Any) -> Network:
+    """Add vertices along the lines of edges, and return the new network.
+
+    No edge is split and no node is made: every edge keeps its row, its
+    ``id`` and its ends, and only its line gains vertices. To join two edges
+    where they cross, add the same vertex to both and then split them where
+    they share it, with `match_shared_vertices` and `split_edges_at_vertices`.
+
+    Each row names a segment of an edge and how far along it the vertex
+    goes. Where the row also gives a place, the vertex is put there as given,
+    and is not tested for being on the segment. That is how two edges are
+    given exactly the same point. Otherwise the place is worked out from the
+    fraction.
+
+    If the edges have M, the M of a new vertex is worked out from the
+    fraction, and is missing if either end of its segment has none. If the
+    edges have Z and no ``z`` is given, Z is worked out the same way.
+
+    A vertex that would be at the place of the vertex before it, or of the
+    end of its segment, is not added.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    vertices : Arrow table or pandas.DataFrame
+        A row for each vertex, with the columns:
+
+        - ``edge``: the ``id`` of an edge.
+        - ``segment``: the position along its line of the vertex that the
+          segment starts at, from zero.
+        - ``fraction``: how far along the segment the vertex goes, from 0 to
+          1. Vertices in one segment are added in the order of their
+          fractions.
+        - ``x``, ``y`` and, if the edges have Z, ``z``: optional. Where to
+          put the vertex. A row may leave them null.
+
+        Other columns are ignored.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, or a row names an edge that does not
+        exist, a segment its line does not have, a fraction outside 0 to 1,
+        or a place that is not finite. The message lists every problem, and
+        nothing is applied. `add_vertices_problems` gives the row of each.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> network = from_lines(geopandas.GeoSeries([LineString([(0, 0), (4, 0)])]))
+    >>> vertices = pandas.DataFrame({"edge": [0, 0], "segment": [0, 0], "fraction": [0.75, 0.25]})
+    >>> add_vertices(network, vertices).edges.geometry[0].wkt
+    'LINESTRING (0 0, 1 0, 3 0, 4 0)'
+    """
+    core = _strict_core(network, "adding vertices")
+    return Network._strict(core.add_vertices(_arrow.plain_table(vertices)))
+
+
+def add_vertices_problems(network: Network, vertices: Any) -> Any:
+    """List every row that stops `add_vertices` from adding these vertices, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``vertices``), ``row`` (the number of the row of the vertices, from
+    zero) and ``problem``. A problem with the whole table has a null ``row``.
+    The table is empty if the vertices can be added.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    vertices : Arrow table or pandas.DataFrame
+        The vertices, as for `add_vertices`.
+    """
+    core = _strict_core(network, "adding vertices")
+    return _arrow.from_stream(core.add_vertices_problems(_arrow.plain_table(vertices)))
+
+
 def label_components(network: Network, column: str = "component_id") -> Network:
     """Label the connected component of each node and edge, and return the new network.
 

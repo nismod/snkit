@@ -312,6 +312,44 @@ impl PyNetwork {
         let merged = py.detach(|| self.inner.merge_nodes(&groups, tolerance, &reducers));
         problems_of(py, merged, "the nodes cannot be merged")
     }
+
+    /// Add points to the network as nodes. Raises ValueError with every problem found.
+    fn add_nodes(&self, py: Python<'_>, points: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let points = table_from(points)?;
+        let inner = py.detach(|| self.inner.add_nodes(&points)).map_err(refused)?;
+        Ok(Self { inner })
+    }
+
+    /// Every problem that stops these points from being added, as an Arrow C stream capsule.
+    fn add_nodes_problems<'py>(
+        &self,
+        py: Python<'py>,
+        points: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let points = table_from(points)?;
+        let added = py.detach(|| self.inner.add_nodes(&points));
+        problems_of(py, added, "the points cannot be added as nodes")
+    }
+
+    /// Add vertices along the lines of edges. Raises ValueError with every problem found.
+    fn add_vertices(&self, py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let vertices = table_from(vertices)?;
+        let inner = py
+            .detach(|| self.inner.add_vertices(&vertices))
+            .map_err(refused)?;
+        Ok(Self { inner })
+    }
+
+    /// Every problem that stops these vertices from being added, as an Arrow C stream capsule.
+    fn add_vertices_problems<'py>(
+        &self,
+        py: Python<'py>,
+        vertices: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let vertices = table_from(vertices)?;
+        let added = py.detach(|| self.inner.add_vertices(&vertices));
+        problems_of(py, added, "the vertices cannot be added")
+    }
 }
 
 /// Set how many threads operations run on. Zero is every CPU the process is allowed.
