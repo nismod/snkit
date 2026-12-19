@@ -97,6 +97,20 @@ is encoded and the order of columns, but it changes no coordinate and no
 other value. A network is refused, with a list of every problem found, if
 making it strict would need any value to change.
 
+A strict network is made in one of three ways. `to_strict` checks tables whose
+IDs are already unsigned 64-bit integers, and changes nothing. `from_lines`
+makes the nodes and the IDs itself. `from_topology` takes nodes and edges
+whose IDs are of any type, numbers them by row, and keeps the IDs they had in
+`source_id`, `source_from_id` and `source_to_id`. Numbering by row gives IDs
+that are dense, which the lookup from ID to position relies on to be an array
+and not a hash map.
+
+IDs are found through a lookup that a network holds for its nodes and for its
+edges. The topology itself holds IDs, not positions: with the lookup, turning
+the ends of every edge into positions costs a few hundredths of a second for
+five million edges, so holding positions would save no time worth the pass it
+adds to every edit that removes nodes.
+
 ### Problems
 
 A constructor or an edit that refuses its input reports every problem, not

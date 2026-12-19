@@ -99,6 +99,37 @@ impl PyNetwork {
         problems_of(py, checked, "the network is not strict")
     }
 
+    /// A network from nodes and edges whose ids may be of any type. Raises ValueError with every problem found.
+    #[staticmethod]
+    #[pyo3(signature = (nodes, edges, directed=false))]
+    fn from_topology(
+        py: Python<'_>,
+        nodes: &Bound<'_, PyAny>,
+        edges: &Bound<'_, PyAny>,
+        directed: bool,
+    ) -> PyResult<Self> {
+        let (nodes, edges) = (table_from(nodes)?, table_from(edges)?);
+        let inner = py
+            .detach(|| Network::from_topology(&nodes, &edges))
+            .map_err(refused)?;
+        Ok(Self {
+            inner: inner.with_directed(directed),
+        })
+    }
+
+    /// Every problem that stops nodes and edges with ids of any type from forming a network,
+    /// as an Arrow C stream capsule.
+    #[staticmethod]
+    fn topology_problems<'py>(
+        py: Python<'py>,
+        nodes: &Bound<'py, PyAny>,
+        edges: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let (nodes, edges) = (table_from(nodes)?, table_from(edges)?);
+        let made = py.detach(|| Network::from_topology(&nodes, &edges));
+        problems_of(py, made, "the tables cannot form a network")
+    }
+
     /// A network with an edge for each line and a node where lines start or end.
     /// Raises ValueError with every problem found.
     #[staticmethod]

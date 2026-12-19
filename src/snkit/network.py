@@ -378,6 +378,98 @@ def read_parquet(
     )
 
 
+def from_topology(nodes: Any, edges: Any, directed: bool = False) -> Network:
+    """Construct a strict network from nodes and edges that already have ids, of any type.
+
+    Use this for a network that already has its topology, such as one made
+    by the functions of snkit 1, whose ids are text. `Network.to_strict`
+    checks a network whose ids are already unsigned 64-bit integers and
+    changes nothing; this gives the nodes and edges new ids and keeps the
+    ones they had.
+
+    The nodes need a column ``id``, and the edges need ``from_id`` and
+    ``to_id`` that hold ids of nodes. The edges may have an ``id``. Ids can be
+    text, whole numbers or any other type that can be compared. If the ids on
+    the edges have another type than those of the nodes, they are cast to it.
+
+    Each node and each edge takes the number of its row, from zero, as its
+    ``id``, and ``from_id`` and ``to_id`` become the new ids of their nodes.
+    The ids as given are kept in ``source_id``, and for edges
+    ``source_from_id`` and ``source_to_id``, which come first among the other
+    columns. No row is added, dropped or moved, and no coordinate changes.
+
+    Parameters
+    ----------
+    nodes : geopandas.GeoDataFrame or Arrow table
+    edges : geopandas.GeoDataFrame or Arrow table
+    directed : bool, default False
+        Whether the edges have a direction.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If a column is already named ``source_id``, ``source_from_id`` or
+        ``source_to_id``; if a node id is missing or repeated; or if an end of
+        an edge is missing or is not the id of a node. Once the ids are sound,
+        the tables must also satisfy the rules that `Network.to_strict`
+        checks, such as each edge starting and ending exactly at its nodes.
+        The message lists every problem. `topology_problems` gives the row of
+        each.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString, Point
+    >>> nodes = geopandas.GeoDataFrame({"id": ["a", "b", "c"]}, geometry=[Point(0, 0), Point(1, 0), Point(1, 1)])
+    >>> edges = geopandas.GeoDataFrame(
+    ...     {"id": ["x", "y"], "from_id": ["a", "b"], "to_id": ["b", "c"]},
+    ...     geometry=[LineString([(0, 0), (1, 0)]), LineString([(1, 0), (1, 1)])],
+    ... )
+    >>> network = from_topology(nodes, edges)
+    >>> network
+    <snkit.Network: 3 nodes, 2 edges, strict>
+    >>> network.edges.drop(columns="geometry")
+       id  from_id  to_id source_id source_from_id source_to_id
+    0   0        0      1         x              a            b
+    1   1        1      2         y              b            c
+    """
+    return Network._strict(_core.Network.from_topology(_arrow.to_table(nodes), _arrow.to_table(edges), directed))
+
+
+def topology_problems(nodes: Any, edges: Any) -> Any:
+    """List every row that stops `from_topology` from taking these nodes and edges, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``nodes`` or ``edges``), ``row`` (the number of the row in that table,
+    from zero) and ``problem``. A problem with a whole table has a null
+    ``row``. The table is empty if the nodes and edges can form a network.
+
+    Problems with the ids are found first. The other rules of a strict
+    network are checked only once the ids are sound.
+
+    Parameters
+    ----------
+    nodes : geopandas.GeoDataFrame or Arrow table
+    edges : geopandas.GeoDataFrame or Arrow table
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString, Point
+    >>> nodes = geopandas.GeoDataFrame({"id": ["a", "b", "a"]}, geometry=[Point(0, 0), Point(1, 0), Point(1, 1)])
+    >>> edges = geopandas.GeoDataFrame(
+    ...     {"from_id": ["a"], "to_id": ["z"]}, geometry=[LineString([(0, 0), (1, 0)])]
+    ... )
+    >>> topology_problems(nodes, edges).to_pylist()  # doctest: +NORMALIZE_WHITESPACE
+    [{'table': 'nodes', 'row': 2, 'problem': 'an id that an earlier row has'},
+     {'table': 'edges', 'row': 0, 'problem': 'a to_id that is not the id of a node'}]
+    """
+    return _arrow.from_stream(_core.Network.topology_problems(_arrow.to_table(nodes), _arrow.to_table(edges)))
+
+
 def from_lines(lines: Any, geometry: Optional[str] = None, directed: bool = False) -> Network:
     """Construct a strict network from lines, joining lines that share an end.
 

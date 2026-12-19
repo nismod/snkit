@@ -352,3 +352,67 @@ fn problems_with_z(change: impl FnOnce(&mut Parts)) -> Vec<String> {
     change(&mut parts);
     messages(&network(&parts))
 }
+
+#[test]
+fn ids_of_any_type_are_numbered_by_row_and_kept() {
+    let nodes = table(
+        vec![
+            text_column("id", vec!["b".to_string(), "a".to_string()]),
+            (
+                geometry_field("geometry", None),
+                binary(vec![wkb_point([1., 0.]), wkb_point([0., 0.])]),
+            ),
+        ],
+        1,
+    );
+    let edges = table(
+        vec![
+            text_column("from_id", vec!["a".to_string()]),
+            text_column("to_id", vec!["b".to_string()]),
+            (
+                geometry_field("geometry", None),
+                binary(vec![wkb_line(&[0., 0., 1., 0.])]),
+            ),
+        ],
+        1,
+    );
+    let network = Network::from_topology(&nodes, &edges).unwrap();
+    assert_strict(&network);
+    let (found_nodes, found_edges) = (network.nodes(false).unwrap(), network.edges(false).unwrap());
+    assert_eq!(names(&found_nodes), ["id", "source_id", "geometry"]);
+    assert_eq!(
+        names(&found_edges),
+        [
+            "id",
+            "from_id",
+            "to_id",
+            "source_from_id",
+            "source_to_id",
+            "geometry"
+        ]
+    );
+    assert_eq!(text(&found_nodes, "source_id"), ["b", "a"]);
+    assert_eq!(
+        (unsigned(&found_edges, "from_id"), unsigned(&found_edges, "to_id")),
+        (vec![1], vec![0])
+    );
+
+    // an end that is no node, and a node id that is repeated
+    let twice = table(
+        vec![
+            text_column("id", vec!["a".to_string(), "a".to_string()]),
+            (
+                geometry_field("geometry", None),
+                binary(vec![wkb_point([1., 0.]), wkb_point([0., 0.])]),
+            ),
+        ],
+        2,
+    );
+    assert_eq!(
+        messages(&Network::from_topology(&twice, &edges)),
+        [
+            "nodes: 1 row with an id that an earlier row has (1)",
+            "edges: 1 row with a to_id that is not the id of a node (0)"
+        ]
+    );
+}

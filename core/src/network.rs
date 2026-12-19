@@ -12,7 +12,7 @@ use crate::geometry::{self, Dimension, Metadata};
 use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
-use crate::{components, construct, merge, near, split, strict, threads};
+use crate::{components, construct, merge, near, split, strict, threads, topology};
 
 /// The names of the columns that hold the topology of a network.
 pub(crate) const ID: &str = "id";
@@ -200,6 +200,30 @@ impl Network {
     pub fn from_tables(nodes: &Table, edges: &Table) -> Result<Network, Problems> {
         let mut problems = Problems::new("the network is not strict");
         strict::check(nodes, edges, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// A network from tables of nodes and edges whose ids may be of any
+    /// type, such as text, or every problem found.
+    ///
+    /// The nodes have a column `id`, and the edges have `from_id` and
+    /// `to_id`, which hold ids of nodes. The edges may have an `id`. Ids are
+    /// compared as they are, after casting those of the edges to the type of
+    /// the node ids if the types differ.
+    ///
+    /// Each node and each edge takes the number of its row as its `id`, and
+    /// `from_id` and `to_id` become the new ids of their nodes. The ids as
+    /// given are kept in the columns `source_id`, and for edges
+    /// `source_from_id` and `source_to_id`, which come first among the
+    /// attributes. No row is added, dropped or moved, and no coordinate
+    /// changes.
+    ///
+    /// The tables are refused if a column already has one of those names, if
+    /// a node id is null or repeated, or if an end of an edge is null or is
+    /// not the id of a node. Once the ids are sound, the tables must satisfy
+    /// everything that [`Network::from_tables`] checks.
+    pub fn from_topology(nodes: &Table, edges: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the tables cannot form a network");
+        topology::from_topology(nodes, edges, &mut problems).ok_or_else(|| problems.sorted())
     }
 
     /// A network with one edge for each line, in the order given.

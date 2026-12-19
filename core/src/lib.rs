@@ -22,6 +22,7 @@ mod split;
 mod strict;
 mod table;
 mod threads;
+mod topology;
 
 pub use network::Network;
 pub use problems::Problems;

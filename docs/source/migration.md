@@ -65,6 +65,19 @@ Functions from snkit 1 accept either kind of network. They return loose
 networks, and their IDs are text such as `node_0`, where a strict network needs
 unsigned 64-bit integers.
 
+`snkit.network.from_topology` makes a strict network from nodes and edges that
+already have IDs of any type, such as a network made by the functions of snkit
+1. It numbers the nodes and edges by row and keeps the IDs they had in
+`source_id`, `source_from_id` and `source_to_id`. The nodes and edges must have
+the same coordinate reference system. `add_endpoints` makes nodes with none, so
+call `network.set_crs(...)` first:
+
+```python
+network = add_topology(add_ids(add_endpoints(snkit.Network(edges=lines))))
+network.set_crs(lines.crs)
+strict = snkit.network.from_topology(network.nodes, network.edges)
+```
+
 `snkit.network.from_lines` constructs a strict network from lines. It joins
 lines where their ends are exactly equal and assigns the IDs itself, so the
 lines must not already have a column named `id`, `from_id` or `to_id`.
