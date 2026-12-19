@@ -260,3 +260,114 @@ fn every_bad_row_is_reported_and_nothing_is_applied() {
         ]
     );
 }
+
+/// Numbers from 0 to 1 that are the same on every run.
+fn numbers_from(seed: u64) -> impl FnMut() -> f64 {
+    let mut state = seed;
+    move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// The groups that pairs within the tolerance join, found by trying every pair.
+fn by_every_pair(
+    network: &Network,
+    tolerance: f64,
+    distance: impl Fn(&[f64], &[f64]) -> f64,
+) -> Vec<Vec<u64>> {
+    let places = places(network);
+    let mut ids: Vec<u64> = places.keys().copied().collect();
+    ids.sort_unstable();
+    let mut group: Vec<usize> = (0..ids.len()).collect();
+    for a in 0..ids.len() {
+        for b in 0..a {
+            if distance(&places[&ids[a]], &places[&ids[b]]) <= tolerance {
+                let (from, to) = (group[a], group[b]);
+                group.iter_mut().filter(|at| **at == from).for_each(|at| *at = to);
+            }
+        }
+    }
+    let mut groups: Vec<Vec<u64>> = Vec::new();
+    for at in 0..ids.len() {
+        let members: Vec<u64> = (0..ids.len())
+            .filter(|other| group[*other] == at)
+            .map(|other| ids[other])
+            .collect();
+        if members.len() > 1 {
+            groups.push(members);
+        }
+    }
+    groups.sort();
+    groups
+}
+
+/// The distance over a sphere by the haversine formula, in metres.
+fn haversine(a: &[f64], b: &[f64]) -> f64 {
+    let (lat_a, lat_b) = (a[1].to_radians(), b[1].to_radians());
+    let (d_lat, d_lon) = (lat_b - lat_a, (b[0] - a[0]).to_radians());
+    let h = (d_lat / 2.).sin().powi(2) + lat_a.cos() * lat_b.cos() * (d_lon / 2.).sin().powi(2);
+    2. * 6_371_008.8 * h.sqrt().min(1.).asin()
+}
+
+#[test]
+fn the_search_agrees_with_trying_every_pair() {
+    // planar: ends scattered over a square, so that many are within the tolerance of another
+    let mut next = numbers_from(7);
+    let shapes: Vec<Vec<f64>> = (0..150)
+        .map(|_| {
+            (0..4)
+                .map(|_| (next() * 40. - 20.).round() / 2. + next() * 0.4)
+                .collect()
+        })
+        .collect();
+    let shapes: Vec<&[f64]> = shapes.iter().map(Vec::as_slice).collect();
+    let plane = network(&shapes);
+    for tolerance in [0., 0.05, 0.3, 1.5, 100.] {
+        let found: Vec<Vec<u64>> = found(&plane.near_nodes(tolerance, false).unwrap())
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        let planar = |a: &[f64], b: &[f64]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        assert_eq!(
+            found,
+            by_every_pair(&plane, tolerance, planar),
+            "tolerance {tolerance}"
+        );
+    }
+
+    // on the sphere: ends round the north pole, across the antimeridian and near the equator
+    let mut next = numbers_from(11);
+    let mut shapes: Vec<Vec<f64>> = Vec::new();
+    for _ in 0..60 {
+        shapes.push(vec![
+            next() * 360. - 180.,
+            89.99 + next() * 0.01,
+            next() * 360. - 180.,
+            89.995,
+        ]);
+        let side = if next() < 0.5 { 179.999 } else { -180. };
+        shapes.push(vec![
+            side + next() * 0.001,
+            next() * 0.002,
+            10. + next() * 0.002,
+            next() * 0.002,
+        ]);
+    }
+    let shapes: Vec<&[f64]> = shapes.iter().map(Vec::as_slice).collect();
+    let sphere = network(&shapes);
+    for tolerance in [0., 5., 40., 300., 5_000.] {
+        let found: Vec<Vec<u64>> = found(&sphere.near_nodes(tolerance, true).unwrap())
+            .into_iter()
+            .map(|row| row.0)
+            .collect();
+        assert_eq!(
+            found,
+            by_every_pair(&sphere, tolerance, haversine),
+            "tolerance {tolerance}"
+        );
+        assert!(tolerance < 5. || !found.is_empty());
+    }
+}

@@ -8,6 +8,7 @@
 //! the sphere each node is a point in three dimensions, so no distance or
 //! search has a special case at the antimeridian or the poles.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -129,6 +130,16 @@ fn list_column<T: arrow::datatypes::ArrowPrimitiveType>(lists: &[Vec<T::Native>]
     ))
 }
 
+/// The cell of a grid that a node is in: a whole number along each axis.
+type Cell = [f64; 3];
+
+/// The order of cells: along the first axis, then the second, then the third.
+fn order(a: &Cell, b: &Cell) -> Ordering {
+    a[0].total_cmp(&b[0])
+        .then(a[1].total_cmp(&b[1]))
+        .then(a[2].total_cmp(&b[2]))
+}
+
 /// Find the groups of nodes that are within `tolerance` of one another. See
 /// [`Network::near_nodes`].
 pub(crate) fn near_nodes(
@@ -143,6 +154,12 @@ pub(crate) fn near_nodes(
     let metric = Metric { geographic };
     let has_z = geometry::has_z(network.node_layout.dimension);
     let count = network.num_nodes();
+    if count > u32::MAX as usize {
+        problems.whole(
+            Some("nodes"),
+            "more than 2^32 nodes, which is too many to search at once",
+        );
+    }
     let (mut ids, mut x, mut y, mut z) = (Vec::with_capacity(count), Vec::new(), Vec::new(), Vec::new());
     for batch in &network.nodes {
         ids.extend_from_slice(batch.ids.values());
@@ -163,55 +180,79 @@ pub(crate) fn near_nodes(
     }
     let positions: Vec<[f64; 3]> = (0..count).map(|node| metric.position(x[node], y[node])).collect();
 
-    // nodes by the cell of a grid they are in: nodes within reach are in the same cell or the next
+    // the cell of a grid that each node is in: nodes within reach are in the same cell or the next.
     // the cells are a little wider than the reach, so that rounding cannot put a pair two cells apart
     let reach = metric.reach(tolerance) * (1.0 + 1e-9);
-    let cell = |position: &[f64; 3]| -> [f64; 3] {
+    let cell = |position: &[f64; 3]| -> Cell {
         // with no reach, a cell is a single position
         position.map(|number| {
             if reach > 0.0 {
-                (number / reach).floor()
+                (number / reach).floor() + 0.0
             } else {
-                number
+                number + 0.0
             }
         })
     };
-    let key = |cell: [f64; 3]| cell.map(|number| (number + 0.0).to_bits());
-    let mut cells: HashMap<[u64; 3], Vec<usize>> = HashMap::new();
-    for (node, position) in positions.iter().enumerate() {
-        cells.entry(key(cell(position))).or_default().push(node);
+    let mut sorted: Vec<(Cell, u32)> = positions
+        .iter()
+        .enumerate()
+        .map(|(node, position)| (cell(position), node as u32))
+        .collect();
+    sorted.sort_unstable_by(|a, b| order(&a.0, &b.0).then(a.1.cmp(&b.1)));
+
+    // The cells next to a cell that come before it in the order are a few
+    // runs of the sorted nodes. Each run starts later as the cell moves on,
+    // so one pass over the nodes finds every pair, with a marker for the
+    // start of each run.
+    let depth: &[f64] = if geographic { &[-1.0, 1.0] } else { &[0.0, 0.0] };
+    let mut runs: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    if reach > 0.0 {
+        for dy in [-1.0, 0.0, 1.0] {
+            runs.push(([-1.0, dy, depth[0]], [-1.0, dy, depth[1]]));
+        }
+        runs.push(([0.0, -1.0, depth[0]], [0.0, -1.0, depth[1]]));
+        if geographic {
+            runs.push(([0.0, 0.0, -1.0], [0.0, 0.0, -1.0]));
+        }
     }
-    let steps: &[f64] = if reach > 0.0 { &[-1.0, 0.0, 1.0] } else { &[0.0] };
-    let depths: &[f64] = if geographic { steps } else { &[0.0] };
+    // the cell itself: the nodes of it that come earlier
+    runs.push(([0.0; 3], [0.0; 3]));
+    let mut starts = vec![0usize; runs.len()];
+    let shifted = |cell: &Cell, by: &[f64; 3]| [cell[0] + by[0], cell[1] + by[1], cell[2] + by[2]];
     let mut parent: Vec<usize> = (0..count).collect();
-    for (node, position) in positions.iter().enumerate() {
-        let at = cell(position);
-        for (dx, dy, dz) in steps.iter().flat_map(|dx| {
-            steps
-                .iter()
-                .flat_map(move |dy| depths.iter().map(move |dz| (dx, dy, dz)))
-        }) {
-            let Some(others) = cells.get(&key([at[0] + dx, at[1] + dy, at[2] + dz])) else {
-                continue;
-            };
-            for other in others.iter().filter(|other| **other < node) {
-                if metric.distance(position, &positions[*other]) <= tolerance {
-                    let (a, b) = (find(&mut parent, node), find(&mut parent, *other));
+    for (place, (at, node)) in sorted.iter().enumerate() {
+        let node = *node as usize;
+        for (run, start) in runs.iter().zip(&mut starts) {
+            let (first, last) = (shifted(at, &run.0), shifted(at, &run.1));
+            while *start < place && order(&sorted[*start].0, &first).is_lt() {
+                *start += 1;
+            }
+            for (cell, other) in &sorted[*start..place] {
+                if order(cell, &last).is_gt() {
+                    break;
+                }
+                let other = *other as usize;
+                if metric.distance(&positions[node], &positions[other]) <= tolerance {
+                    let (a, b) = (find(&mut parent, node), find(&mut parent, other));
                     parent[a.max(b)] = a.min(b);
                 }
             }
         }
     }
+    drop(sorted);
 
     // the groups of two or more, each in order of id, and in order of their lowest id
-    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
-    for node in 0..count {
-        members.entry(find(&mut parent, node)).or_default().push(node);
+    let roots: Vec<usize> = (0..count).map(|node| find(&mut parent, node)).collect();
+    let mut sizes = vec![0u32; count];
+    for root in &roots {
+        sizes[*root] += 1;
     }
-    let mut groups: Vec<Vec<usize>> = members.into_values().filter(|group| group.len() > 1).collect();
-    for group in &mut groups {
-        group.sort_unstable_by_key(|node| ids[*node]);
-    }
+    let mut grouped: Vec<usize> = (0..count).filter(|node| sizes[roots[*node]] > 1).collect();
+    grouped.sort_unstable_by_key(|node| (roots[*node], ids[*node]));
+    let mut groups: Vec<Vec<usize>> = grouped
+        .chunk_by(|a, b| roots[*a] == roots[*b])
+        .map(<[usize]>::to_vec)
+        .collect();
     groups.sort_unstable_by_key(|group| ids[group[0]]);
 
     let (mut nodes, mut distances) = (Vec::new(), Vec::new());
