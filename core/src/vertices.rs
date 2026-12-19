@@ -10,19 +10,27 @@ use crate::table::Table;
 const VERTICES: &str = "vertices";
 
 /// One vertex to add.
-struct Asked {
+#[derive(Clone, Copy)]
+pub(crate) struct Asked {
     /// The position of the edge among the edges.
-    edge: usize,
+    pub edge: usize,
     /// The vertex that the segment starts at.
-    segment: u64,
+    pub segment: u64,
     /// How far along the segment the vertex is, from 0 to 1.
-    fraction: f64,
+    pub fraction: f64,
     /// Where to put it, if that was given: X and Y, and Z if it was given too.
-    place: Option<([f64; 2], Option<f64>)>,
+    pub place: Option<([f64; 2], Option<f64>)>,
+}
+
+/// The order in which vertices are added: by edge, by segment, and by how far along the segment.
+pub(crate) fn in_order(a: &Asked, b: &Asked) -> std::cmp::Ordering {
+    (a.edge, a.segment)
+        .cmp(&(b.edge, b.segment))
+        .then(a.fraction.total_cmp(&b.fraction))
 }
 
 /// A number between two others: `from` at 0 and `to` at 1.
-fn between(from: f64, to: f64, fraction: f64) -> f64 {
+pub(crate) fn between(from: f64, to: f64, fraction: f64) -> f64 {
     if fraction == 0.0 {
         from
     } else if fraction == 1.0 {
@@ -107,11 +115,7 @@ fn read(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<
         return None;
     }
     // vertices in one segment go in by how far along it they are, and then as they were given
-    asked.sort_by(|a, b| {
-        (a.edge, a.segment)
-            .cmp(&(b.edge, b.segment))
-            .then(a.fraction.total_cmp(&b.fraction))
-    });
+    asked.sort_by(in_order);
     Some(asked)
 }
 
@@ -121,6 +125,12 @@ fn read(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<
 /// Returns the new network, or `None` if there is any problem.
 pub(crate) fn add_vertices(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<Network> {
     let asked = read(network, vertices, problems)?;
+    insert(network, &asked, problems)
+}
+
+/// Add vertices that have been checked, and are in the order of the edges,
+/// of the segments of each and of the fractions along each segment.
+pub(crate) fn insert(network: &Network, asked: &[Asked], problems: &mut Problems) -> Option<Network> {
     let layout = &network.edge_layout;
     let size = layout.dimension.size();
     let place_size = geometry::place(layout.dimension).size();

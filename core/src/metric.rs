@@ -93,4 +93,50 @@ impl Metric {
         let latitude = mean[2].atan2(mean[0].hypot(mean[1])).to_degrees();
         (mean[1].atan2(mean[0]).to_degrees(), latitude)
     }
+
+    /// The distance between two places given as coordinates.
+    pub fn apart(self, a: [f64; 2], b: [f64; 2]) -> f64 {
+        self.distance(&self.position(a[0], a[1]), &self.position(b[0], b[1]))
+    }
+
+    /// Where `place` is as seen from `from`, on a plane that is true near
+    /// `from`: for longitude and latitude, east and north in degrees of
+    /// latitude.
+    pub fn seen_from(self, from: [f64; 2], place: [f64; 2]) -> [f64; 2] {
+        let east = if self.geographic {
+            from[1].to_radians().cos()
+        } else {
+            1.0
+        };
+        [(place[0] - from[0]) * east, place[1] - from[1]]
+    }
+
+    /// How far along the segment from `a` to `b` the place nearest to `from`
+    /// is, from 0 to 1. A segment is straight in its coordinates.
+    pub fn nearest_along(self, from: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+        let (a, b) = (self.seen_from(from, a), self.seen_from(from, b));
+        let along = [b[0] - a[0], b[1] - a[1]];
+        let length = along[0] * along[0] + along[1] * along[1];
+        if length == 0.0 {
+            return 0.0;
+        }
+        let fraction = -(a[0] * along[0] + a[1] * along[1]) / length;
+        if fraction.is_nan() {
+            0.0
+        } else {
+            fraction.clamp(0.0, 1.0)
+        }
+    }
+
+    /// How many units of each coordinate a distance covers at most, for
+    /// places no nearer a pole than `latitude`: degrees of longitude and of
+    /// latitude, or the distance itself on the plane.
+    pub fn span(self, distance: f64, latitude: f64) -> [f64; 2] {
+        if !self.geographic {
+            return [distance, distance];
+        }
+        let north = (distance / RADIUS).to_degrees();
+        let nearest_pole = (latitude.abs() + north).min(89.9);
+        [north / nearest_pole.to_radians().cos(), north]
+    }
 }

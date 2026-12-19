@@ -350,6 +350,43 @@ impl PyNetwork {
         let added = py.detach(|| self.inner.add_vertices(&vertices));
         problems_of(py, added, "the vertices cannot be added")
     }
+
+    /// The nearest place on an edge to each node, as an Arrow C stream capsule.
+    /// Raises ValueError if the search is refused.
+    #[pyo3(signature = (max_distance, geographic, nodes=None))]
+    fn nearest_edges<'py>(
+        &self,
+        py: Python<'py>,
+        max_distance: f64,
+        geographic: bool,
+        nodes: Option<Vec<u64>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py
+            .detach(|| {
+                self.inner
+                    .nearest_edges(max_distance, nodes.as_deref(), geographic)
+            })
+            .map_err(refused)?;
+        stream(py, &table)
+    }
+
+    /// Link each node listed to a place on an edge. Raises ValueError with every problem found.
+    fn link_nodes(&self, py: Python<'_>, links: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let links = table_from(links)?;
+        let inner = py.detach(|| self.inner.link_nodes(&links)).map_err(refused)?;
+        Ok(Self { inner })
+    }
+
+    /// Every problem that stops these links from being made, as an Arrow C stream capsule.
+    fn link_nodes_problems<'py>(
+        &self,
+        py: Python<'py>,
+        links: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let links = table_from(links)?;
+        let linked = py.detach(|| self.inner.link_nodes(&links));
+        problems_of(py, linked, "the nodes cannot be linked")
+    }
 }
 
 /// Set how many threads operations run on. Zero is every CPU the process is allowed.

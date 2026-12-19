@@ -112,10 +112,10 @@ fn crowded(network: &Network, place_size: usize, parts: &[Part]) -> Maybe {
 }
 
 /// Some rows of one batch of edges: a piece of work for one thread.
-type Part = (usize, Range<usize>);
+pub(crate) type Part = (usize, Range<usize>);
 
 /// The edges in parts of at most a few thousand rows, in order.
-fn parts(network: &Network) -> Vec<Part> {
+pub(crate) fn parts(network: &Network) -> Vec<Part> {
     const ROWS: usize = 16_384;
     let mut parts = Vec::new();
     for (batch, edges) in network.edges.iter().enumerate() {
@@ -286,14 +286,14 @@ pub(crate) fn shared_vertices(network: &Network) -> Table {
 
 /// One split asked for along an edge.
 #[derive(Clone, Copy)]
-struct Asked {
+pub(crate) struct Asked {
     /// The position of the edge among the edges.
-    edge: usize,
-    vertex: u64,
+    pub edge: usize,
+    pub vertex: u64,
     /// The node to join the pieces at, if one was named.
-    node: Option<u64>,
+    pub node: Option<u64>,
     /// The row of the table of splits that asked for it.
-    row: u64,
+    pub row: u64,
 }
 
 /// Read the table of splits and check every row against the network.
@@ -378,6 +378,13 @@ pub(crate) fn split_at_vertices(
     problems: &mut Problems,
 ) -> Option<Network> {
     let asked = read_splits(network, splits, problems)?;
+    apply_splits(network, &asked, problems)
+}
+
+/// Split edges at vertices that have been checked: each is between the ends
+/// of its line, none is listed twice, and they are in the order of the edges
+/// and along each line.
+pub(crate) fn apply_splits(network: &Network, asked: &[Asked], problems: &mut Problems) -> Option<Network> {
     let layout = &network.edge_layout;
     let (size, place_size) = (layout.dimension.size(), geometry::place(layout.dimension).size());
     let mut next_node = next_id(network.nodes.iter().map(|batch| &batch.ids));

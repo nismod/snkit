@@ -12,7 +12,7 @@ use crate::geometry::{self, Dimension, Metadata};
 use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
-use crate::{components, construct, merge, near, nodes, split, strict, threads, topology, vertices};
+use crate::{components, construct, link, merge, near, nodes, split, strict, threads, topology, vertices};
 
 /// The names of the columns that hold the topology of a network.
 pub(crate) const ID: &str = "id";
@@ -559,5 +559,59 @@ impl Network {
     pub fn add_vertices(&self, vertices: &Table) -> Result<Network, Problems> {
         let mut problems = Problems::new("the vertices cannot be added");
         vertices::add_vertices(self, vertices, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Find, for each node asked about, the nearest place on an edge that is
+    /// no further than `max_distance`.
+    ///
+    /// `nodes` lists the ids of the nodes to find a place for. Without it,
+    /// they are the nodes that no edge joins. With `geographic`, the
+    /// coordinates are longitude and latitude in degrees and distance is in
+    /// metres over a sphere: the nearest place on each segment is found on a
+    /// plane that is true near the node, which holds for the short distances
+    /// a link is for, so `max_distance` may be no more than 100 km. A segment
+    /// is not followed across the antimeridian. Otherwise distance is planar.
+    /// Z is not part of the distance.
+    ///
+    /// The table has a row for each node that has a place: `node`, its id;
+    /// `edge`, the id of the edge; `segment`, the position along its line of
+    /// the vertex the segment starts at; `fraction`, how far along the
+    /// segment the place is, from 0 to 1; `x`, `y` and, if the edges have it,
+    /// `z`, the place; and `distance`. Where places on several edges are
+    /// equally near, the edge with the lowest id is given, and then the
+    /// lowest segment and fraction. The rows are in the order of the nodes.
+    pub fn nearest_edges(
+        &self,
+        max_distance: f64,
+        nodes: Option<&[u64]>,
+        geographic: bool,
+    ) -> Result<Table, Problems> {
+        let mut problems = Problems::new("the nodes cannot be matched to edges");
+        let found =
+            threads::run(|| link::nearest_edges(self, max_distance, nodes, geographic, &mut problems));
+        found.ok_or_else(|| problems.sorted())
+    }
+
+    /// Link each node listed in `links` to a place on an edge, and return
+    /// the new network, or every problem with the rows of `links`.
+    ///
+    /// `links` has the columns that [`Network::nearest_edges`] gives: `node`,
+    /// `edge`, `segment` and `fraction`, and optionally `x`, `y` and `z`,
+    /// which are used as they are if given. Other columns are ignored, and
+    /// nothing is searched for or measured.
+    ///
+    /// For each row a node is made at the place, the edge is split there,
+    /// and an edge of two vertices is made from the node listed to the node
+    /// at the place. If the place is an end of the edge, the link goes to the
+    /// node at that end and the edge is not split. If it is at a vertex along
+    /// the line, the edge is split there and no vertex is added. Rows with
+    /// one place share one node.
+    ///
+    /// The new edges come after those there were, in the order of the rows,
+    /// with new ids and no attributes, so every attribute of the edges may
+    /// then be null. If the edges have M, the new edges have a missing M.
+    pub fn link_nodes(&self, links: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the nodes cannot be linked");
+        link::link_nodes(self, links, &mut problems).ok_or_else(|| problems.sorted())
     }
 }

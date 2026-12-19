@@ -11,6 +11,7 @@ mod construct;
 pub mod geometry;
 mod graph;
 mod index;
+mod link;
 mod merge;
 mod metric;
 mod near;

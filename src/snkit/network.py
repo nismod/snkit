@@ -1285,6 +1285,145 @@ def add_vertices_problems(network: Network, vertices: Any) -> Any:
     return _arrow.from_stream(core.add_vertices_problems(_arrow.plain_table(vertices)))
 
 
+def match_nearest_edge(network: Network, max_distance: float, nodes: Optional[Any] = None) -> Any:
+    """Find the nearest place on an edge to each node, as a ``pyarrow.Table``.
+
+    Use this to join places such as stations or ports, added with
+    `add_nodes`, to a network of roads or railways.
+
+    The coordinate reference system decides how distance is measured, as for
+    `match_near_nodes`. If it is geographic, ``max_distance`` is in metres,
+    and may be no more than 100 km: the nearest place on each segment is
+    found on a plane that is true near the node, which holds for the short
+    distances that a link is for. An edge is not followed across the
+    antimeridian. Otherwise distance is planar, in the units of the
+    coordinates. Z is not part of the distance.
+
+    The table has a row for each node that has an edge within
+    ``max_distance``, in the order of the nodes:
+
+    - ``node``: the ``id`` of the node.
+    - ``edge``: the ``id`` of the nearest edge.
+    - ``segment``: the position along its line of the vertex that the
+      nearest segment starts at, from zero.
+    - ``fraction``: how far along that segment the nearest place is, from 0
+      to 1.
+    - ``x``, ``y`` and, if the edges have it, ``z``: the nearest place.
+    - ``distance``: how far the node is from it.
+
+    Where places on several edges are equally near, the edge with the lowest
+    ``id`` is given, and then the lowest segment and fraction.
+
+    Each row is one link. Filter the rows, or change them, and give them to
+    `link_nodes_to_edges`.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    max_distance : float
+        The greatest distance at which an edge is found. It must be finite,
+        and zero or more.
+    nodes : list of int, optional
+        The ``id`` of each node to find an edge for. By default, every node
+        that no edge joins.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, the distance cannot be used, or a node
+        named is not a node of the network.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString, Point
+    >>> network = from_lines(geopandas.GeoSeries([LineString([(0, 0), (4, 0)])]))
+    >>> network = add_nodes(network, geopandas.GeoDataFrame({"name": ["Central"]}, geometry=[Point(1, 2)]))
+    >>> links = match_nearest_edge(network, max_distance=5)
+    >>> links.to_pylist()
+    [{'node': 2, 'edge': 0, 'segment': 0, 'fraction': 0.25, 'x': 1.0, 'y': 0.0, 'distance': 2.0}]
+    >>> linked = link_nodes_to_edges(network, links)
+    >>> linked
+    <snkit.Network: 4 nodes, 3 edges, strict>
+    >>> [line.wkt for line in linked.edges.geometry]
+    ['LINESTRING (0 0, 1 0)', 'LINESTRING (1 0, 4 0)', 'LINESTRING (1 2, 1 0)']
+    """
+    core = _strict_core(network, "finding the nearest edges")
+    named = None if nodes is None else [int(node) for node in nodes]
+    return _arrow.from_stream(core.nearest_edges(float(max_distance), _is_geographic(core), named))
+
+
+def link_nodes_to_edges(network: Network, links: Any) -> Network:
+    """Link each node listed to a place on an edge, and return the new network.
+
+    The rows are applied as given, and nothing is searched for or measured.
+    To link nodes to their nearest edges, give the table from
+    `match_nearest_edge`, filtered or changed as needed.
+
+    For each row, a node is made at the place on the edge, the edge is split
+    there, and an edge of two vertices is made from the node listed to the
+    node at the place:
+
+    - If the place is an end of the edge, the link goes to the node at that
+      end, and the edge is not split.
+    - If the place is at a vertex along the line, the edge is split at that
+      vertex and no vertex is added.
+    - Rows with one place share one node.
+
+    The pieces of an edge that is split have new ``id`` values and its
+    columns, as with `split_edges_at_vertices`. The new edges come after the
+    edges there were, in the order of the rows, with new ``id`` values and
+    nothing in the other columns. If the edges have M, the new edges have no
+    measure.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    links : Arrow table or pandas.DataFrame
+        A row for each link, with the columns ``node``, the ``id`` of a node;
+        ``edge``, the ``id`` of an edge; ``segment`` and ``fraction``, which
+        say where along the edge, as for `add_vertices`; and optionally
+        ``x``, ``y`` and ``z``, the place, which is used as it is if given.
+        Other columns are ignored.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, or a row names a node or edge that does
+        not exist, a segment its line does not have, a fraction outside 0 to
+        1, or a place that is not finite. The message lists every problem,
+        and nothing is applied. `link_nodes_to_edges_problems` gives the row
+        of each.
+    """
+    core = _strict_core(network, "linking nodes")
+    return Network._strict(core.link_nodes(_arrow.plain_table(links)))
+
+
+def link_nodes_to_edges_problems(network: Network, links: Any) -> Any:
+    """List every row that stops `link_nodes_to_edges` from making these links, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``links``), ``row`` (the number of the row of the links, from zero) and
+    ``problem``. A problem with the whole table has a null ``row``. The table
+    is empty if the links can be made.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    links : Arrow table or pandas.DataFrame
+        The links, as for `link_nodes_to_edges`.
+    """
+    core = _strict_core(network, "linking nodes")
+    return _arrow.from_stream(core.link_nodes_problems(_arrow.plain_table(links)))
+
+
 def label_components(network: Network, column: str = "component_id") -> Network:
     """Label the connected component of each node and edge, and return the new network.
 

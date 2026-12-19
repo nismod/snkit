@@ -169,8 +169,22 @@ unless all fit. It reads the rows as given and holds no state between them.
 | Shared vertices | a vertex of an edge, and the node there if any | `edge`, `vertex`, `node` | `split_edges_at_vertices` |
 | Through nodes | a chain of edges and the nodes between them | `nodes`, `edges` (lists, in order) | `merge_edges_through_nodes` |
 | Near nodes | a group of nodes and where to put them | `nodes`, `distances` (lists), `x`, `y`, `z` | `merge_nodes` |
-| Crossings (later) | two edges and where they cross | to be designed | split at a measure |
-| Nearest edge (later) | a node and a place on an edge | to be designed | split and link |
+| Nearest edge | a node and a place on an edge | `node`, `edge`, `segment`, `fraction`, `x`, `y`, `z`, `distance` | `link_nodes_to_edges` |
+| Crossings (later) | an edge and a place where another meets it | `edge`, `segment`, `fraction`, `x`, `y`, `z`, `crossing`, `other_edge` | `add_vertices`, then the split |
+
+A place along an edge is named by `segment`, the vertex its segment starts
+at, and `fraction`, how far along the segment it is. Those place a vertex
+without any test of whether a point is on a line, which rounding could fail.
+A row may also give the place as coordinates, which are then used as they
+are: that is how two edges that cross are given exactly the same point.
+
+Two edits take no match. `add_nodes` brings points from another table into
+the network as nodes. `add_vertices` puts vertices into lines and splits
+nothing, so that splitting has one form: add the vertex, then split where
+edges share it. `link_nodes_to_edges` is built from those steps: it adds the
+vertex, splits there, and adds an edge. On five million edges that costs
+about a second and a half whether there are a thousand links or a hundred
+thousand, since each step passes over the network once.
 
 Matchers are named `match_` and the kind. Each edit has a companion that
 returns its problems as a table.

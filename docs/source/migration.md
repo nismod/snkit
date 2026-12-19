@@ -106,6 +106,11 @@ environment variable `SNKIT_THREADS` lowers the number. This is separate from
 nodes, and `add_vertices` adds vertices along the lines of edges without
 splitting them.
 
+`snkit.network.match_nearest_edge` and `link_nodes_to_edges` join nodes to the
+nearest place on an edge, on a strict network. `link_nodes_to_nearest_edge`
+still works as before. The new functions take a greatest distance, and on a
+geographic coordinate reference system it is in metres.
+
 ## Changes to functions from snkit 1
 
 - `add_endpoints` and `get_endpoints` give the new nodes the coordinate
