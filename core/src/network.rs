@@ -13,8 +13,8 @@ use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
 use crate::{
-    components, construct, crossings, link, merge, near, nodes, overlaps, parallel, split, strict, threads,
-    topology, vertices,
+    assign, components, construct, crossings, link, merge, near, nodes, overlaps, parallel, split, strict,
+    threads, topology, vertices,
 };
 
 /// The names of the columns that hold the topology of a network.
@@ -634,9 +634,27 @@ impl Network {
     /// The new edges come after those there were, in the order of the rows,
     /// with new ids and no attributes, so every attribute of the edges may
     /// then be null. If the edges have M, the new edges have a missing M.
-    pub fn link_nodes(&self, links: &Table) -> Result<Network, Problems> {
+    ///
+    /// `columns` names columns of `links` to put on the new edges, each
+    /// under its own name. One that the edges have must have the type they
+    /// have. One that they lack is added, and is null for the edges there
+    /// were.
+    pub fn link_nodes(&self, links: &Table, columns: &[String]) -> Result<Network, Problems> {
         let mut problems = Problems::new("the nodes cannot be linked");
-        link::link_nodes(self, links, &mut problems).ok_or_else(|| problems.sorted())
+        link::link_nodes(self, links, columns, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Set attribute columns of the nodes, or of the edges, and return the
+    /// new network, or every problem with the columns.
+    ///
+    /// `columns` has a row for each node or edge, in their order, and a
+    /// column for each attribute to set. A column takes the place of the
+    /// attribute of its name, or comes after the others if there is none.
+    /// The topology and the geometry cannot be set, so nothing needs to be
+    /// checked again.
+    pub fn with_columns(&self, of_nodes: bool, columns: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the columns cannot be set");
+        assign::with_columns(self, of_nodes, columns, &mut problems).ok_or_else(|| problems.sorted())
     }
 
     /// Find where edges meet without sharing a vertex.

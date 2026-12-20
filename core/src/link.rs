@@ -17,7 +17,8 @@ use crate::geometry::{self, Lines, Place};
 use crate::graph::Starts;
 use crate::index::IdMap;
 use crate::metric::Metric;
-use crate::network::{EdgeBatch, Layout, Network};
+use crate::network::{EdgeBatch, Layout, Network, FROM, ID, TO};
+use crate::nodes::widened;
 use crate::problems::Problems;
 use crate::split::{self, parts};
 use crate::table::Table;
@@ -422,8 +423,62 @@ fn read(network: &Network, links: &Table, problems: &mut Problems) -> Option<Vec
 /// each problem with a row of `links`.
 ///
 /// Returns the new network, or `None` if there is any problem.
-pub(crate) fn link_nodes(network: &Network, links: &Table, problems: &mut Problems) -> Option<Network> {
-    let links = read(network, links, problems)?;
+pub(crate) fn link_nodes(
+    network: &Network,
+    links: &Table,
+    columns: &[String],
+    problems: &mut Problems,
+) -> Option<Network> {
+    let given = links;
+    let links = read(network, given, problems);
+    // the columns of the links to put on the new edges, each as one array
+    let attributes = &network.edge_layout.attributes;
+    let mut carried: Vec<(Arc<Field>, ArrayRef)> = Vec::new();
+    for name in columns {
+        let taken = [ID, FROM, TO].contains(&name.as_str()) || *name == network.edge_layout.geometry;
+        let Ok(index) = given.schema().index_of(name) else {
+            problems.whole(Some(LINKS), format!("no '{name}' column to put on the new edges"));
+            continue;
+        };
+        let field = given.schema().field(index);
+        if taken {
+            problems.whole(
+                Some(LINKS),
+                format!("'{name}' is a topology or geometry column of the edges, which cannot be given"),
+            );
+        } else if let Some(ours) = attributes
+            .field_with_name(name)
+            .ok()
+            .filter(|ours| ours.data_type() != field.data_type())
+        {
+            problems.whole(
+                Some(LINKS),
+                format!(
+                    "'{name}' is {} in the links and {} in the edges",
+                    field.data_type(),
+                    ours.data_type()
+                ),
+            );
+        } else if carried.iter().any(|(other, _)| other.name() == name) {
+            problems.whole(Some(LINKS), format!("'{name}' is named more than once"));
+        } else {
+            let arrays: Vec<&dyn arrow::array::Array> = given
+                .batches()
+                .iter()
+                .map(|batch| batch.column(index).as_ref())
+                .collect();
+            let values = if arrays.is_empty() {
+                arrow::array::new_empty_array(field.data_type())
+            } else {
+                arrow::compute::concat(&arrays).expect("the batches of a table have one type")
+            };
+            carried.push((Arc::new(field.clone().with_nullable(true)), values));
+        }
+    }
+    if !problems.is_empty() {
+        return None;
+    }
+    let links = links?;
     if links.is_empty() {
         return Some(network.clone());
     }
@@ -490,22 +545,25 @@ pub(crate) fn link_nodes(network: &Network, links: &Table, problems: &mut Proble
         problems.whole(None, "there is no id left for a new edge");
         return None;
     }
-    let fields: Vec<Field> = layout
+    // the new edges have nothing in the columns of the edges but what is given, so each may be null
+    let mut fields: Vec<Field> = layout
         .attributes
         .fields()
         .iter()
         .map(|field| field.as_ref().clone().with_nullable(true))
         .collect();
+    for (field, _) in &carried {
+        if layout.attributes.index_of(field.name()).is_err() {
+            fields.push(field.as_ref().clone());
+        }
+    }
     let schema = Arc::new(Schema::new_with_metadata(
         fields,
         layout.attributes.metadata().clone(),
     ));
     let mut edges: Vec<EdgeBatch> = split.edges.clone();
     for batch in &mut edges {
-        let options = RecordBatchOptions::new().with_row_count(Some(batch.ids.len()));
-        let columns = batch.attributes.columns().to_vec();
-        batch.attributes = RecordBatch::try_new_with_options(schema.clone(), columns, &options)
-            .expect("only whether the attributes may be null changed");
+        batch.attributes = widened(&batch.attributes, &schema, batch.ids.len());
     }
     let count = links.len();
     let (mut to, mut coords) = (Vec::with_capacity(count), Vec::with_capacity(2 * size * count));
@@ -522,7 +580,12 @@ pub(crate) fn link_nodes(network: &Network, links: &Table, problems: &mut Proble
     let columns: Vec<ArrayRef> = schema
         .fields()
         .iter()
-        .map(|field| new_null_array(field.data_type(), count))
+        .map(
+            |field| match carried.iter().find(|(given, _)| given.name() == field.name()) {
+                Some((_, values)) => values.clone(),
+                None => new_null_array(field.data_type(), count),
+            },
+        )
         .collect();
     let options = RecordBatchOptions::new().with_row_count(Some(count));
     edges.push(EdgeBatch {

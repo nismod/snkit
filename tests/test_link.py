@@ -229,6 +229,36 @@ def test_z_is_worked_out_and_a_link_has_no_measure():
     assert all(math.isnan(vertex[3]) for vertex in link)
 
 
+def test_columns_of_the_links_are_put_on_the_new_edges():
+    lines = geopandas.GeoDataFrame({"kind": ["road"], "lanes": [2]}, geometry=[LineString([(0, 0), (4, 0), (8, 0)])])
+    network = add_nodes(from_lines(lines), geopandas.GeoSeries([Point(1, 1), Point(6, -2)]))
+    links = match_nearest_edge(network, 5).to_pandas()
+    links["kind"] = pandas.array(["link", "link"], dtype="string[pyarrow]").astype(network.edges.kind.dtype)
+    links["name"] = ["north", "south"]
+    linked = link_nodes_to_edges(network, links, columns=["kind", "distance", "name"])
+    edges = linked.edges
+    # a column the edges have is filled, and one they lack is added and is missing for the roads
+    assert list(edges.columns) == ["id", "from_id", "to_id", "kind", "lanes", "distance", "name", "geometry"]
+    assert edges.kind.tolist() == ["road", "road", "road", "link", "link"]
+    assert edges["distance"].tolist()[3:] == [1.0, 2.0] and edges["distance"].isna().tolist()[:3] == [True] * 3
+    assert edges.name.tolist()[3:] == ["north", "south"] and edges.lanes.isna().tolist() == [False] * 3 + [True] * 2
+    # the new edges are last, with ids that follow one another
+    assert edges.id.tolist()[3:] == [edges.id.max() - 1, edges.id.max()]
+    assert linked.is_strict
+
+    found = link_nodes_to_edges_problems(
+        network, links.assign(lanes="two"), columns=["lanes", "speed", "id", "kind", "kind"]
+    )
+    assert [row["problem"] for row in found.to_pylist()] == [
+        "'lanes' is LargeUtf8 in the links and Int64 in the edges",
+        "no 'speed' column to put on the new edges",
+        "no 'id' column to put on the new edges",
+        "'kind' is named more than once",
+    ]
+    with pytest.raises(ValueError, match="the nodes cannot be linked"):
+        link_nodes_to_edges(network, links, columns=["speed"])
+
+
 def test_links_that_cannot_be_made_are_listed():
     network = with_stations([(1, 1)])
     links = pandas.DataFrame(

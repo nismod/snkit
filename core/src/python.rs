@@ -389,10 +389,13 @@ impl PyNetwork {
         stream(py, &table)
     }
 
-    /// Link each node listed to a place on an edge. Raises ValueError with every problem found.
-    fn link_nodes(&self, py: Python<'_>, links: &Bound<'_, PyAny>) -> PyResult<Self> {
+    /// Link each node listed to a place on an edge, with the columns named put on the new edges.
+    /// Raises ValueError with every problem found.
+    fn link_nodes(&self, py: Python<'_>, links: &Bound<'_, PyAny>, columns: Vec<String>) -> PyResult<Self> {
         let links = table_from(links)?;
-        let inner = py.detach(|| self.inner.link_nodes(&links)).map_err(refused)?;
+        let inner = py
+            .detach(|| self.inner.link_nodes(&links, &columns))
+            .map_err(refused)?;
         Ok(Self { inner })
     }
 
@@ -401,10 +404,20 @@ impl PyNetwork {
         &self,
         py: Python<'py>,
         links: &Bound<'py, PyAny>,
+        columns: Vec<String>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
         let links = table_from(links)?;
-        let linked = py.detach(|| self.inner.link_nodes(&links));
+        let linked = py.detach(|| self.inner.link_nodes(&links, &columns));
         problems_of(py, linked, "the nodes cannot be linked")
+    }
+
+    /// Set attribute columns of the nodes or of the edges. Raises ValueError with every problem found.
+    fn with_columns(&self, py: Python<'_>, of_nodes: bool, columns: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let columns = table_from(columns)?;
+        let inner = py
+            .detach(|| self.inner.with_columns(of_nodes, &columns))
+            .map_err(refused)?;
+        Ok(Self { inner })
     }
 
     /// Where edges meet without sharing a vertex, as an Arrow C stream capsule.

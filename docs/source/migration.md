@@ -21,7 +21,15 @@ longer changes the network:
 network.edges["speed"] = 50  # changes a copy, and the network keeps its edges
 ```
 
-Assign a whole table to change the network:
+`network.assign_edges(...)` and `network.assign_nodes(...)` return a network
+with columns set, and keep a strict network strict:
+
+```python
+network = network.assign_edges(speed=50)
+```
+
+Or assign a whole table to change the network in place, which makes a strict
+network loose:
 
 ```python
 network.edges = network.edges.assign(speed=50)
@@ -115,6 +123,10 @@ works as before.
 another, and `split_edges_at_overlaps` makes each such stretch an edge of its
 own. `match_parallel_edges` and `merge_parallel_edges` then make edges that
 join the same two nodes along the same path into one.
+
+`snkit.network.match_edges_within` finds every edge within a distance of each
+node, where `match_nearest_edge` finds the nearest. `link_nodes_to_edges` takes
+`columns=[...]`, the columns of the links to put on the new edges.
 
 `snkit.network.match_nearest_edge` and `link_nodes_to_edges` join nodes to the
 nearest place on an edge, on a strict network. `link_nodes_to_nearest_edge`

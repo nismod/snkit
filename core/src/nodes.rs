@@ -16,7 +16,7 @@ const POINTS: &str = "points";
 
 /// A batch of attributes with the columns of `schema`: those of `batch` by
 /// name, and nulls for the rest.
-fn widened(batch: &RecordBatch, schema: &Arc<Schema>, rows: usize) -> RecordBatch {
+pub(crate) fn widened(batch: &RecordBatch, schema: &Arc<Schema>, rows: usize) -> RecordBatch {
     let columns: Vec<ArrayRef> = schema
         .fields()
         .iter()

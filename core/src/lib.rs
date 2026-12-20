@@ -5,6 +5,7 @@
 //! network, and [`Network::from_lines`] constructs one from lines. Each
 //! returns every problem found, as [`Problems`], if the input is refused.
 
+mod assign;
 mod columns;
 mod components;
 mod construct;

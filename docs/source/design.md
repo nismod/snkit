@@ -144,6 +144,12 @@ revisions.
 A convenience function that searches and applies in one call is a named
 sequence of these functions with documented defaults.
 
+Setting attribute columns is neither a match nor an edit of the topology.
+`assign_nodes` and `assign_edges` return a network with columns set, and a
+strict network stays strict, since the topology and the geometry cannot be set
+that way and nothing needs checking again. Assigning a whole table, which can
+change anything, still makes a network loose.
+
 A function that only adds a column, such as labelling connected components,
 is none of the three. It takes a strict network and returns one, and changes
 nothing but the column it writes. The label of a component is the lowest ID of
@@ -170,6 +176,7 @@ unless all fit. It reads the rows as given and holds no state between them.
 | Through nodes | a chain of edges and the nodes between them | `nodes`, `edges` (lists, in order) | `merge_edges_through_nodes` |
 | Near nodes | a group of nodes and where to put them | `nodes`, `distances` (lists), `x`, `y`, `z` | `merge_nodes` |
 | Nearest edge | a node and a place on an edge | `node`, `edge`, `segment`, `fraction`, `x`, `y`, `z`, `distance` | `link_nodes_to_edges` |
+| Edges within | a node and a place on each edge in reach | as nearest edge | `link_nodes_to_edges` |
 | Crossings | an edge and a place where another meets it | `edge`, `segment`, `fraction`, `x`, `y`, `z`, `crossing`, `other_edge` | `add_vertices`, then the split |
 | Overlaps | an edge and a stretch of it that another edge runs along | `edge`, `segment`, `fraction`, `x`, `y`, `end_segment`, `end_fraction`, `end_x`, `end_y`, `overlap`, `other_edge` | `split_edges_at_overlaps` |
 | Parallel edges | a group of edges that join the same two nodes along the same path | `edges` (a list) | `merge_parallel_edges` |

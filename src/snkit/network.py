@@ -163,6 +163,83 @@ class Network:
     def edges(self, edges: Any) -> None:
         self._replace("edges", edges)
 
+    def _assign(self, which: str, columns: Dict[str, Any]) -> Network:
+        """A network with columns of one table set, which is strict if this one is."""
+        held = self._table(which)
+        rows = held.num_rows
+        arrays = {}
+        for name, values in columns.items():
+            if isinstance(values, (pa.Array, pa.ChunkedArray)):
+                array = values
+            elif isinstance(values, (pandas.Series, pandas.Index)):
+                array = pa.Array.from_pandas(values)
+            elif isinstance(values, (str, bytes)) or not hasattr(values, "__len__"):
+                # one value for every row
+                array = pa.repeat(pa.scalar(values), rows)
+            else:
+                array = pa.array(values)
+            if len(array) != rows:
+                raise ValueError(f"'{name}' has {len(array)} values and the {which} have {rows} rows")
+            arrays[name] = array
+        if self._core is not None:
+            return Network._strict(self._core.with_columns(which == "nodes", pa.table(arrays)))
+        topology = ["id", "from_id", "to_id"]
+        geometry = _arrow.geometry_name(held) if rows or held.num_columns else None
+        for name, array in arrays.items():
+            if name in topology or name == geometry:
+                raise ValueError(
+                    f"'{name}' is a topology or geometry column of the {which}, which cannot be set: "
+                    f"assign a whole table to network.{which}"
+                )
+            index = held.schema.get_field_index(name)
+            if index >= 0:
+                held = held.set_column(index, name, array)
+            elif geometry is not None and held.schema.names[-1] == geometry:
+                # as in a strict network, a new column comes before the geometry where that is last
+                held = held.add_column(held.num_columns - 1, name, array)
+            else:
+                held = held.append_column(name, array)
+        network = self.copy()
+        network._tables[which] = held
+        return network
+
+    def assign_nodes(self, **columns: Any) -> Network:
+        """Return a network with columns of the nodes set, as ``assign_edges`` sets those of the edges."""
+        return self._assign("nodes", columns)
+
+    def assign_edges(self, **columns: Any) -> Network:
+        """Return a network with columns of the edges set.
+
+        Each keyword names a column, as with ``pandas.DataFrame.assign``. A
+        column that the edges have is replaced where it is, and a new one
+        comes after the others. The values are an array, a list or a
+        ``pandas.Series`` with a value for each edge, in the order of the
+        edges, or one value to give every edge.
+
+        A strict network stays strict. The topology and the geometry cannot
+        be set this way, so nothing is checked again. Assigning a table to
+        ``network.edges`` makes a strict network loose; this does not.
+
+        Raises
+        ------
+        ValueError
+            If a column does not have a value for each edge, or is named
+            ``id``, ``from_id``, ``to_id`` or as the geometry column.
+
+        Examples
+        --------
+        >>> from shapely.geometry import LineString
+        >>> network = from_lines(geopandas.GeoSeries([LineString([(0, 0), (1, 0)]), LineString([(1, 0), (2, 0)])]))
+        >>> marked = network.assign_edges(kind="road", lanes=[2, 1])
+        >>> marked
+        <snkit.Network: 3 nodes, 2 edges, strict>
+        >>> marked.edges.drop(columns="geometry")
+           id  from_id  to_id  kind  lanes
+        0   0        0      1  road      2
+        1   1        1      2  road      1
+        """
+        return self._assign("edges", columns)
+
     @property
     def nodes_arrow(self) -> Any:
         """The nodes as a ``pyarrow.Table``.
@@ -1406,7 +1483,7 @@ def match_edges_within(network: Network, max_distance: float, nodes: Optional[An
     return _arrow.from_stream(core.edges_within(float(max_distance), _is_geographic(core), named))
 
 
-def link_nodes_to_edges(network: Network, links: Any) -> Network:
+def link_nodes_to_edges(network: Network, links: Any, columns: Optional[List[str]] = None) -> Network:
     """Link each node listed to a place on an edge, and return the new network.
 
     The rows are applied as given, and nothing is searched for or measured.
@@ -1425,9 +1502,26 @@ def link_nodes_to_edges(network: Network, links: Any) -> Network:
 
     The pieces of an edge that is split have new ``id`` values and its
     columns, as with `split_edges_at_vertices`. The new edges come after the
-    edges there were, in the order of the rows, with new ``id`` values and
-    nothing in the other columns. If the edges have M, the new edges have no
-    measure.
+    edges there were, in the order of the rows, with new ``id`` values that
+    follow one another. If the edges have M, the new edges have no measure.
+
+    The new edges have nothing in the columns of the edges, unless ``columns``
+    names columns of the links to put on them. A column that the edges
+    already have is filled for the new edges, and must have the same type. A
+    column that they lack is added, and is missing for the edges there were.
+    Use this to mark the new edges, or to keep the distance of each link:
+
+    >>> from shapely.geometry import LineString, Point
+    >>> roads = geopandas.GeoDataFrame({"kind": ["road"]}, geometry=[LineString([(0, 0), (4, 0)])])
+    >>> network = add_nodes(from_lines(roads), geopandas.GeoSeries([Point(1, 2)]))
+    >>> links = match_nearest_edge(network, max_distance=5)
+    >>> links = links.append_column("kind", pa.array(["link"] * links.num_rows, pa.large_string()))
+    >>> linked = link_nodes_to_edges(network, links, columns=["kind", "distance"])
+    >>> linked.edges.drop(columns="geometry")
+       id  from_id  to_id  kind  distance
+    0   1        0      3  road       NaN
+    1   2        3      1  road       NaN
+    2   3        2      3  link       2.0
 
     Parameters
     ----------
@@ -1438,7 +1532,9 @@ def link_nodes_to_edges(network: Network, links: Any) -> Network:
         ``edge``, the ``id`` of an edge; ``segment`` and ``fraction``, which
         say where along the edge, as for `add_vertices`; and optionally
         ``x``, ``y`` and ``z``, the place, which is used as it is if given.
-        Other columns are ignored.
+        Other columns are ignored unless ``columns`` names them.
+    columns : list of str, optional
+        The names of columns of the links to put on the new edges.
 
     Returns
     -------
@@ -1455,10 +1551,10 @@ def link_nodes_to_edges(network: Network, links: Any) -> Network:
         of each.
     """
     core = _strict_core(network, "linking nodes")
-    return Network._strict(core.link_nodes(_arrow.plain_table(links)))
+    return Network._strict(core.link_nodes(_arrow.plain_table(links), list(columns or [])))
 
 
-def link_nodes_to_edges_problems(network: Network, links: Any) -> Any:
+def link_nodes_to_edges_problems(network: Network, links: Any, columns: Optional[List[str]] = None) -> Any:
     """List every row that stops `link_nodes_to_edges` from making these links, as a ``pyarrow.Table``.
 
     The table has a row for each problem, with the columns ``table``
@@ -1472,9 +1568,11 @@ def link_nodes_to_edges_problems(network: Network, links: Any) -> Any:
         A strict network.
     links : Arrow table or pandas.DataFrame
         The links, as for `link_nodes_to_edges`.
+    columns : list of str, optional
+        The columns to put on the new edges, as for `link_nodes_to_edges`.
     """
     core = _strict_core(network, "linking nodes")
-    return _arrow.from_stream(core.link_nodes_problems(_arrow.plain_table(links)))
+    return _arrow.from_stream(core.link_nodes_problems(_arrow.plain_table(links), list(columns or [])))
 
 
 def match_crossings(network: Network, robust: bool = True) -> Any:
