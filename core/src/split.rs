@@ -16,10 +16,11 @@ use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use crate::columns::{next_id, whole_numbers};
 use crate::geometry::{self, Lines, Place};
 use crate::graph::Starts;
-use crate::index::mix;
+use crate::index::{mix, IdMap};
 use crate::network::{EdgeBatch, Layout, Network, NodeBatch};
 use crate::problems::Problems;
 use crate::table::Table;
+use crate::vertices;
 use rayon::prelude::*;
 
 const SPLITS: &str = "splits";
@@ -547,4 +548,73 @@ pub(crate) fn apply_splits(network: &Network, asked: &[Asked], problems: &mut Pr
         edge_layout: layout.clone(),
         edges,
     })
+}
+
+/// Add vertices to edges and split every edge at the places of those
+/// vertices, without searching the network for other places.
+///
+/// `asked` has been checked, and is in the order that vertices are added in.
+/// An edge is split wherever it has a vertex at one of the places, between
+/// its ends: the edge the vertex was added to, and any edge that already had
+/// a vertex there. The pieces join at the node there with the lowest id, or
+/// at a new node.
+pub(crate) fn split_at_places(
+    network: &Network,
+    asked: &[vertices::Asked],
+    problems: &mut Problems,
+) -> Option<Network> {
+    let place_size = geometry::place(network.edge_layout.dimension).size();
+    let has_z = geometry::has_z(network.edge_layout.dimension);
+    let starts = Starts::new(network.edges.iter().map(|batch| batch.ids.len()));
+    // the places, and the node at each if there is one
+    let mut node_at: IdMap<Place, Option<u64>> = IdMap::default();
+    for vertex in asked {
+        let (batch, row) = starts.at(vertex.edge);
+        let lines = Lines::new(&network.edges[batch].lines);
+        let (from, to) = (
+            lines.vertex(row, vertex.segment as usize),
+            lines.vertex(row, vertex.segment as usize + 1),
+        );
+        let place = vertices::place_of(vertex, from, to, has_z);
+        node_at.insert(geometry::place_key(&place), None);
+    }
+    for batch in &network.nodes {
+        for (row, id) in batch.ids.values().iter().enumerate() {
+            let at = geometry::place_key(&geometry::point(&batch.points, row)[..place_size]);
+            if let Some(node) = node_at.get_mut(&at) {
+                *node = Some(node.map_or(*id, |node| node.min(*id)));
+            }
+        }
+    }
+
+    let added = vertices::insert(network, asked, problems)?;
+    let mut cuts: Vec<Asked> = Vec::new();
+    let mut edge = 0;
+    for batch in &added.edges {
+        let lines = Lines::new(&batch.lines);
+        for row in 0..batch.ids.len() {
+            let before = cuts.len();
+            let mut last = 0;
+            for (vertex, place) in runs(&lines, row, place_size) {
+                last = vertex;
+                if let (true, Some(node)) = (vertex > 0, node_at.get(&place)) {
+                    cuts.push(Asked {
+                        edge,
+                        vertex: vertex as u64,
+                        node: *node,
+                        row: 0,
+                    });
+                }
+            }
+            // the last run of vertices is the end of the line
+            if cuts[before..]
+                .last()
+                .is_some_and(|cut| cut.vertex as usize == last)
+            {
+                cuts.pop();
+            }
+            edge += 1;
+        }
+    }
+    apply_splits(&added, &cuts, problems)
 }

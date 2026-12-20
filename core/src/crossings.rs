@@ -24,8 +24,9 @@ use crate::graph::Starts;
 use crate::index::IdMap;
 use crate::network::Network;
 use crate::problems::Problems;
+use crate::split;
 use crate::table::Table;
-use crate::vertices::between;
+use crate::vertices::{self, between};
 
 /// How many cells of the grid a segment may pass along its length before
 /// it is tried against every other segment instead.
@@ -448,4 +449,15 @@ pub(crate) fn crossings(
     columns.push(Arc::new(UInt64Array::from(other_edge)));
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns);
     Some(Table::from_batch(batch.expect("the columns have one length")))
+}
+
+/// Add a vertex at each crossing listed and split the edges there, recording
+/// each problem with a row of `crossings`.
+pub(crate) fn split_at_crossings(
+    network: &Network,
+    crossings: &Table,
+    problems: &mut Problems,
+) -> Option<Network> {
+    let asked = vertices::read(network, crossings, "crossings", problems)?;
+    split::split_at_places(network, &asked, problems)
 }

@@ -40,27 +40,33 @@ pub(crate) fn between(from: f64, to: f64, fraction: f64) -> f64 {
     }
 }
 
-/// Read the table of vertices and check every row against the network.
-/// Returns the vertices in the order of the edges and along each line.
-fn read(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<Vec<Asked>> {
-    let edge = whole_numbers(vertices, "edge", VERTICES, false, problems);
-    let segment = whole_numbers(vertices, "segment", VERTICES, false, problems);
-    let fraction = numbers(vertices, "fraction", VERTICES, problems);
+/// Read a table of vertices, which is named `of` in the problems, and check
+/// every row against the network. Returns the vertices in the order of the
+/// edges and along each line.
+pub(crate) fn read(
+    network: &Network,
+    vertices: &Table,
+    of: &'static str,
+    problems: &mut Problems,
+) -> Option<Vec<Asked>> {
+    let edge = whole_numbers(vertices, "edge", of, false, problems);
+    let segment = whole_numbers(vertices, "segment", of, false, problems);
+    let fraction = numbers(vertices, "fraction", of, problems);
     let has = |name: &str| vertices.schema().index_of(name).is_ok();
     let (x, y) = match (has("x"), has("y")) {
         (true, true) => (
-            numbers(vertices, "x", VERTICES, problems),
-            numbers(vertices, "y", VERTICES, problems),
+            numbers(vertices, "x", of, problems),
+            numbers(vertices, "y", of, problems),
         ),
         (false, false) => (None, None),
         _ => {
-            problems.whole(Some(VERTICES), "'x' and 'y' must both be given, or neither");
+            problems.whole(Some(of), "'x' and 'y' must both be given, or neither");
             (None, None)
         }
     };
     let has_z = geometry::has_z(network.edge_layout.dimension);
     let z = if has_z && has("z") {
-        numbers(vertices, "z", VERTICES, problems)
+        numbers(vertices, "z", of, problems)
     } else {
         None
     };
@@ -75,17 +81,17 @@ fn read(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<
     for row in 0..edge.len() {
         let at = row as u64;
         let (Some(edge), Some(segment), Some(fraction)) = (edge[row], segment[row], fraction[row]) else {
-            problems.row(VERTICES, "a null edge, segment or fraction", at);
+            problems.row(of, "a null edge, segment or fraction", at);
             continue;
         };
         if !(0.0..=1.0).contains(&fraction) {
-            problems.row(VERTICES, "a fraction that is not from 0 to 1", at);
+            problems.row(of, "a fraction that is not from 0 to 1", at);
         }
         let place = match (x.as_ref().map(|x| x[row]), y.as_ref().map(|y| y[row])) {
             (Some(Some(x)), Some(Some(y))) => Some(([x, y], z.as_ref().and_then(|z| z[row]))),
             (None | Some(None), None | Some(None)) => None,
             _ => {
-                problems.row(VERTICES, "an x without a y, or a y without an x", at);
+                problems.row(of, "an x without a y, or a y without an x", at);
                 None
             }
         };
@@ -93,16 +99,16 @@ fn read(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<
             xy.iter().all(|number| number.is_finite()) && z.is_none_or(f64::is_finite)
         };
         if !place.as_ref().is_none_or(finite) {
-            problems.row(VERTICES, "a place that is not finite", at);
+            problems.row(of, "a place that is not finite", at);
         }
         let Some(edge) = edge_of.get(edge) else {
-            problems.row(VERTICES, "an edge that is not the id of an edge", at);
+            problems.row(of, "an edge that is not the id of an edge", at);
             continue;
         };
         let (batch, line) = starts.at(edge);
         let count = Lines::new(&network.edges[batch].lines).vertices(line) as u64;
         if segment + 1 >= count {
-            problems.row(VERTICES, "a segment that its line does not have", at);
+            problems.row(of, "a segment that its line does not have", at);
         }
         asked.push(Asked {
             edge,
@@ -119,12 +125,26 @@ fn read(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<
     Some(asked)
 }
 
+/// Where a vertex goes: X and Y, and Z if the edges have it. `from` and `to`
+/// are the ends of its segment.
+pub(crate) fn place_of(vertex: &Asked, from: &[f64], to: &[f64], has_z: bool) -> Vec<f64> {
+    let at = |axis: usize| between(from[axis], to[axis], vertex.fraction);
+    let mut numbers = match vertex.place {
+        Some((xy, _)) => xy.to_vec(),
+        None => vec![at(0), at(1)],
+    };
+    if has_z {
+        numbers.push(vertex.place.and_then(|(_, z)| z).unwrap_or_else(|| at(2)));
+    }
+    numbers
+}
+
 /// Add the vertices listed to the lines of their edges, recording each
 /// problem with a row of `vertices`.
 ///
 /// Returns the new network, or `None` if there is any problem.
 pub(crate) fn add_vertices(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<Network> {
-    let asked = read(network, vertices, problems)?;
+    let asked = read(network, vertices, VERTICES, problems)?;
     insert(network, &asked, problems)
 }
 
@@ -164,13 +184,7 @@ pub(crate) fn insert(network: &Network, asked: &[Asked], problems: &mut Problems
                     .next_if(|vertex| vertex.edge == rows_before + row && vertex.segment == segment as u64)
                 {
                     let at = |axis: usize| between(from[axis], to[axis], vertex.fraction);
-                    let mut numbers = match vertex.place {
-                        Some((xy, _)) => xy.to_vec(),
-                        None => vec![at(0), at(1)],
-                    };
-                    if has_z {
-                        numbers.push(vertex.place.and_then(|(_, z)| z).unwrap_or_else(|| at(2)));
-                    }
+                    let mut numbers = place_of(vertex, from, to, has_z);
                     // a vertex at the place of the one before it, or of the end of its segment, adds nothing
                     let before = &coords[coords.len() - size..coords.len() - size + place_size];
                     let same = |other: &[f64]| geometry::place_key(other) == geometry::place_key(&numbers);

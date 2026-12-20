@@ -401,6 +401,27 @@ impl PyNetwork {
             .map_err(refused)?;
         stream(py, &table)
     }
+
+    /// Add a vertex at each crossing listed and split the edges there.
+    /// Raises ValueError with every problem found.
+    fn split_edges_at_crossings(&self, py: Python<'_>, crossings: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let crossings = table_from(crossings)?;
+        let inner = py
+            .detach(|| self.inner.split_edges_at_crossings(&crossings))
+            .map_err(refused)?;
+        Ok(Self { inner })
+    }
+
+    /// Every problem that stops the edges from being split at these crossings, as an Arrow C stream capsule.
+    fn split_edges_at_crossings_problems<'py>(
+        &self,
+        py: Python<'py>,
+        crossings: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let crossings = table_from(crossings)?;
+        let split = py.detach(|| self.inner.split_edges_at_crossings(&crossings));
+        problems_of(py, split, "the edges cannot be split at the crossings")
+    }
 }
 
 /// Set how many threads operations run on. Zero is every CPU the process is allowed.

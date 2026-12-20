@@ -1497,6 +1497,75 @@ def match_crossings(network: Network, robust: bool = True) -> Any:
     return _arrow.from_stream(core.crossings(_is_geographic(core), bool(robust)))
 
 
+def split_edges_at_crossings(network: Network, crossings: Any) -> Network:
+    """Add a vertex at each crossing listed, split the edges there, and return the new network.
+
+    This does in one step what `add_vertices`, `match_shared_vertices` and
+    `split_edges_at_vertices` do in three, for the places listed, without
+    searching the network again for the vertices just added.
+
+    Each vertex is added to its edge, as `add_vertices` adds it. Then every
+    edge is split wherever it has a vertex at one of those places, between
+    its ends: the edges the vertices were added to, and any edge that
+    already had a vertex there. The pieces join at the node there with the
+    lowest ``id``, or at a new node, and have new ``id`` values and the
+    columns of their edge, as with `split_edges_at_vertices`.
+
+    Only the places listed are split at. A vertex that edges share somewhere
+    else is left as it is: `match_shared_vertices` finds those.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    crossings : Arrow table or pandas.DataFrame
+        The table from `match_crossings`, filtered or changed as needed. It
+        needs the columns that `add_vertices` takes: ``edge``, ``segment``
+        and ``fraction``, and optionally ``x``, ``y`` and ``z``.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, or a row cannot be applied, as for
+        `add_vertices`. The message lists every problem, and nothing is
+        applied. `split_edges_at_crossings_problems` gives the row of each.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoSeries([LineString([(0, 0), (4, 4)]), LineString([(0, 4), (4, 0)])])
+    >>> network = from_lines(lines)
+    >>> split_edges_at_crossings(network, match_crossings(network))
+    <snkit.Network: 5 nodes, 4 edges, strict>
+    """
+    core = _strict_core(network, "splitting edges at crossings")
+    return Network._strict(core.split_edges_at_crossings(_arrow.plain_table(crossings)))
+
+
+def split_edges_at_crossings_problems(network: Network, crossings: Any) -> Any:
+    """List every row that stops `split_edges_at_crossings` from being applied, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``crossings``), ``row`` (the number of the row of the crossings, from
+    zero) and ``problem``. A problem with the whole table has a null ``row``.
+    The table is empty if the edges can be split.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    crossings : Arrow table or pandas.DataFrame
+        The crossings, as for `split_edges_at_crossings`.
+    """
+    core = _strict_core(network, "splitting edges at crossings")
+    return _arrow.from_stream(core.split_edges_at_crossings_problems(_arrow.plain_table(crossings)))
+
+
 def label_components(network: Network, column: str = "component_id") -> Network:
     """Label the connected component of each node and edge, and return the new network.
 

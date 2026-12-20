@@ -647,4 +647,23 @@ impl Network {
         let found = threads::run(|| crossings::crossings(self, geographic, exact, &mut problems));
         found.ok_or_else(|| problems.sorted())
     }
+
+    /// Add a vertex at each crossing listed in `crossings`, split the edges
+    /// there, and return the new network, or every problem with the rows.
+    ///
+    /// `crossings` has the columns that [`Network::add_vertices`] takes, as
+    /// [`Network::crossings`] gives them. Each vertex is added to its edge,
+    /// and then every edge is split wherever it has a vertex at one of those
+    /// places, between its ends: the edges the vertices were added to, and
+    /// any edge that already had a vertex there. The pieces join at the node
+    /// there with the lowest id, or at a new node.
+    ///
+    /// This gives what adding the vertices and then splitting at shared
+    /// vertices gives, where the places listed are the only vertices that
+    /// edges share. It does not look for others, so a vertex that edges
+    /// share somewhere else is left as it is.
+    pub fn split_edges_at_crossings(&self, crossings: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the edges cannot be split at the crossings");
+        crossings::split_at_crossings(self, crossings, &mut problems).ok_or_else(|| problems.sorted())
+    }
 }

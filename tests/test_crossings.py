@@ -11,7 +11,7 @@ from fractions import Fraction
 import geopandas
 import pandas
 import pytest
-from helpers import line_wkb, wkb_table
+from helpers import assert_same_frame, line_wkb, wkb_table
 from hypothesis import given
 from hypothesis import strategies as st
 from shapely.geometry import LineString
@@ -21,6 +21,8 @@ from snkit.network import (
     from_lines,
     match_crossings,
     match_shared_vertices,
+    split_edges_at_crossings,
+    split_edges_at_crossings_problems,
     split_edges_at_vertices,
 )
 
@@ -133,6 +135,43 @@ def test_adding_the_vertices_leaves_no_crossing(shapes):
     assert split.is_strict and match_crossings(split).num_rows == 0
     nodes = {(point.x, point.y) for point in split.nodes.geometry}
     assert {(row["x"], row["y"]) for row in crossings.to_pylist()} <= nodes
+
+
+@given(lines_that_cross_exactly(), st.data())
+def test_splitting_at_crossings_is_adding_then_splitting_at_shared_vertices(shapes, data):
+    # start from a network with no vertex that edges share and have not been split at
+    network = network_of(shapes)
+    network = split_edges_at_vertices(network, match_shared_vertices(network))
+    crossings = match_crossings(network)
+    at_once = split_edges_at_crossings(network, crossings)
+    added = add_vertices(network, crossings)
+    in_steps = split_edges_at_vertices(added, match_shared_vertices(added))
+    assert at_once.is_strict
+    assert_same_frame(at_once.nodes, in_steps.nodes)
+    assert_same_frame(at_once.edges, in_steps.edges)
+
+    # with only some crossings, the rest are left: nothing is split but at the places given
+    numbers = sorted(set(crossings["crossing"].to_pylist()))
+    keep = set(data.draw(st.lists(st.sampled_from(numbers), unique=True))) if numbers else set()
+    some = crossings.filter(pandas.Series(crossings["crossing"].to_pylist()).isin(keep).to_numpy())
+    partly = split_edges_at_crossings(network, some)
+    assert partly.is_strict
+    left = {(row["x"], row["y"]) for row in match_crossings(partly).to_pylist()}
+    asked = {(row["x"], row["y"]) for row in some.to_pylist()}
+    assert not (left & asked)
+    assert left == {(row["x"], row["y"]) for row in crossings.to_pylist()} - asked
+
+
+def test_crossings_that_cannot_be_split_at_are_listed():
+    network = network_of([[(0, 0), (4, 4)], [(0, 4), (4, 0)]])
+    crossings = pandas.DataFrame({"edge": [0, 7], "segment": [0, 0], "fraction": [0.5, 0.5]})
+    found = split_edges_at_crossings_problems(network, crossings).to_pylist()
+    assert found == [{"table": "crossings", "row": 1, "problem": "an edge that is not the id of an edge"}]
+    with pytest.raises(ValueError, match="the edges cannot be split at the crossings"):
+        split_edges_at_crossings(network, crossings)
+    # one edge alone is split where it is asked, and the other is left whole
+    alone = split_edges_at_crossings(network, crossings.iloc[:1])
+    assert (len(alone.nodes), len(alone.edges)) == (5, 3)
 
 
 def test_a_vertex_along_another_edge_and_an_edge_that_crosses_itself():
