@@ -1353,6 +1353,59 @@ def match_nearest_edge(network: Network, max_distance: float, nodes: Optional[An
     return _arrow.from_stream(core.nearest_edges(float(max_distance), _is_geographic(core), named))
 
 
+def match_edges_within(network: Network, max_distance: float, nodes: Optional[Any] = None) -> Any:
+    """Find the nearest place on every edge within a distance of each node, as a ``pyarrow.Table``.
+
+    This is `match_nearest_edge` for every edge in reach, not only the
+    nearest. Use it where a place should be joined to each line it is beside,
+    such as a station to the tracks on both sides of it.
+
+    The table has the columns that `match_nearest_edge` gives, with a row for
+    each node and each edge that comes within ``max_distance`` of it, at the
+    nearest place on that edge. The rows of a node are together, the nearest
+    first.
+
+    Where several edges are nearest to a node at one place, such as an end
+    that they share, only the edge with the lowest ``id`` has a row, so that
+    one link is made to that place. A line that is in pieces can still have
+    several rows for one node, at places a little apart on pieces that
+    follow one another. Filter the rows as needed before giving them to
+    `link_nodes_to_edges`.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    max_distance : float
+        The greatest distance at which an edge is found, as for
+        `match_nearest_edge`.
+    nodes : list of int, optional
+        The ``id`` of each node to find edges for. By default, every node
+        that no edge joins.
+
+    Raises
+    ------
+    ValueError
+        As for `match_nearest_edge`.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString, Point
+    >>> tracks = geopandas.GeoSeries([LineString([(0, 0), (4, 0)]), LineString([(0, 2), (4, 2)])])
+    >>> network = add_nodes(from_lines(tracks), geopandas.GeoSeries([Point(1, 0.5)]))
+    >>> match_nearest_edge(network, max_distance=2).select(["node", "edge", "distance"]).to_pylist()
+    [{'node': 4, 'edge': 0, 'distance': 0.5}]
+    >>> links = match_edges_within(network, max_distance=2)
+    >>> links.select(["node", "edge", "distance"]).to_pylist()
+    [{'node': 4, 'edge': 0, 'distance': 0.5}, {'node': 4, 'edge': 1, 'distance': 1.5}]
+    >>> link_nodes_to_edges(network, links)
+    <snkit.Network: 7 nodes, 6 edges, strict>
+    """
+    core = _strict_core(network, "finding the edges within a distance")
+    named = None if nodes is None else [int(node) for node in nodes]
+    return _arrow.from_stream(core.edges_within(float(max_distance), _is_geographic(core), named))
+
+
 def link_nodes_to_edges(network: Network, links: Any) -> Network:
     """Link each node listed to a place on an edge, and return the new network.
 

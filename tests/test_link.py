@@ -11,6 +11,7 @@ import math
 import geopandas
 import pandas
 import pytest
+import shapely.ops
 from helpers import all_coordinates, line_wkb, wkb_table
 from hypothesis import given
 from hypothesis import strategies as st
@@ -23,6 +24,7 @@ from snkit.network import (
     label_components,
     link_nodes_to_edges,
     link_nodes_to_edges_problems,
+    match_edges_within,
     match_nearest_edge,
 )
 
@@ -74,6 +76,41 @@ def test_the_place_found_is_the_nearest_there_is(given_tables, max_distance):
         for edge, line in line_of.items():
             if edge < row["edge"]:
                 assert line.distance(point) >= row["distance"] - 1e-9
+
+
+@given(roads_and_stations(), st.sampled_from([0.0, 0.5, 1.5, 20.0]))
+def test_every_edge_within_the_distance_is_found(given_tables, max_distance):
+    lines, points = given_tables
+    network = add_nodes(from_lines(lines), points)
+    stations = network.nodes.iloc[-len(points) :]
+    within = match_edges_within(network, max_distance)
+    found = within.to_pylist()
+    nearest = match_nearest_edge(network, max_distance).to_pylist()
+    line_of = dict(zip(network.edges.id.tolist(), network.edges.geometry))
+    by_node = {}
+    for row in found:
+        by_node.setdefault(row["node"], []).append(row)
+    # the first row of each node is its nearest edge, and the rest are in order of distance
+    assert [rows[0] for rows in by_node.values()] == nearest
+    for node, point in zip(stations.id.tolist(), stations.geometry):
+        rows = by_node.get(node, [])
+        assert [row["distance"] for row in rows] == sorted(row["distance"] for row in rows)
+        assert len({row["edge"] for row in rows}) == len(rows)
+        assert len({(row["x"], row["y"]) for row in rows}) == len(rows)
+        for row in rows:
+            assert row["distance"] == pytest.approx(line_of[row["edge"]].distance(point), abs=1e-9)
+        # an edge in reach has a row, unless its nearest place is that of an edge with a lower id
+        for edge, line in line_of.items():
+            distance = line.distance(point)
+            if distance > max_distance * (1 + 1e-12) + 1e-12 or edge in {row["edge"] for row in rows}:
+                continue
+            assert distance <= max_distance + 1e-9
+            place = shapely.ops.nearest_points(line, point)[0]
+            assert any(
+                row["edge"] < edge and math.dist((row["x"], row["y"]), (place.x, place.y)) < 1e-9 for row in rows
+            )
+    linked = link_nodes_to_edges(network, within)
+    assert linked.is_strict and len(linked.edges) >= len(network.edges) + len(found)
 
 
 @given(roads_and_stations(), st.data())

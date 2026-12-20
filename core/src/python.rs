@@ -370,6 +370,25 @@ impl PyNetwork {
         stream(py, &table)
     }
 
+    /// The nearest place on every edge in reach of each node, as an Arrow C stream capsule.
+    /// Raises ValueError if the search is refused.
+    #[pyo3(signature = (max_distance, geographic, nodes=None))]
+    fn edges_within<'py>(
+        &self,
+        py: Python<'py>,
+        max_distance: f64,
+        geographic: bool,
+        nodes: Option<Vec<u64>>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py
+            .detach(|| {
+                self.inner
+                    .edges_within(max_distance, nodes.as_deref(), geographic)
+            })
+            .map_err(refused)?;
+        stream(py, &table)
+    }
+
     /// Link each node listed to a place on an edge. Raises ValueError with every problem found.
     fn link_nodes(&self, py: Python<'_>, links: &Bound<'_, PyAny>) -> PyResult<Self> {
         let links = table_from(links)?;

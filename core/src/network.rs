@@ -591,7 +591,28 @@ impl Network {
     ) -> Result<Table, Problems> {
         let mut problems = Problems::new("the nodes cannot be matched to edges");
         let found =
-            threads::run(|| link::nearest_edges(self, max_distance, nodes, geographic, &mut problems));
+            threads::run(|| link::nearest_edges(self, max_distance, nodes, geographic, false, &mut problems));
+        found.ok_or_else(|| problems.sorted())
+    }
+
+    /// Find, for each node asked about, the nearest place on every edge
+    /// that is no further than `max_distance`.
+    ///
+    /// This is as [`Network::nearest_edges`], with a row for each node and
+    /// each edge in reach, where that gives the one nearest edge. Where
+    /// several edges are nearest to a node at one place, such as an end
+    /// they share, only the one with the lowest id has a row, so that one
+    /// link is made to that place. The rows of a node are together, the
+    /// nearest first.
+    pub fn edges_within(
+        &self,
+        max_distance: f64,
+        nodes: Option<&[u64]>,
+        geographic: bool,
+    ) -> Result<Table, Problems> {
+        let mut problems = Problems::new("the nodes cannot be matched to edges");
+        let found =
+            threads::run(|| link::nearest_edges(self, max_distance, nodes, geographic, true, &mut problems));
         found.ok_or_else(|| problems.sorted())
     }
 

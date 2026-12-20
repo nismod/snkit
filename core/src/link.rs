@@ -4,6 +4,7 @@
 //! an edge. [`link_nodes`] makes a node at each place it is given and an
 //! edge to it, and does not search or measure.
 
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow::array::{new_null_array, ArrayRef, Float64Array, UInt64Array};
@@ -69,6 +70,7 @@ pub(crate) fn nearest_edges(
     max_distance: f64,
     nodes: Option<&[u64]>,
     geographic: bool,
+    every: bool,
     problems: &mut Problems,
 ) -> Option<Table> {
     if !(max_distance >= 0.0 && max_distance.is_finite()) {
@@ -157,8 +159,8 @@ pub(crate) fn nearest_edges(
     let found = parts(network)
         .par_iter()
         .fold(
-            || vec![None; places.len()],
-            |mut found: Vec<Option<Found>>, (batch, rows)| {
+            || (vec![None; places.len()], Vec::new()),
+            |(mut found, mut all): (Vec<Option<Found>>, Vec<(usize, Found)>), (batch, rows)| {
                 let lines = &views[*batch];
                 for row in rows.clone() {
                     let edge = (network.edges[*batch].ids.value(row), edge_starts.of(*batch) + row);
@@ -175,7 +177,12 @@ pub(crate) fn nearest_edges(
                                 segment,
                                 fraction,
                             };
-                            if distance <= max_distance && found[at].is_none_or(|best| this.before(&best)) {
+                            if distance > max_distance {
+                                return;
+                            }
+                            if every {
+                                all.push((at, this));
+                            } else if found[at].is_none_or(|best| this.before(&best)) {
                                 found[at] = Some(this);
                             }
                         };
@@ -197,16 +204,65 @@ pub(crate) fn nearest_edges(
                         }
                     }
                 }
-                found
+                (found, all)
             },
         )
-        .reduce(|| vec![None; places.len()], nearer);
+        .reduce(
+            || (vec![None; places.len()], Vec::new()),
+            |a, mut b| {
+                let mut all = a.1;
+                all.append(&mut b.1);
+                (nearer(a.0, b.0), all)
+            },
+        );
+    let place_of = |found: &Found| {
+        let (batch, row) = edge_starts.at(found.edge.1);
+        let (a, b) = (
+            views[batch].vertex(row, found.segment),
+            views[batch].vertex(row, found.segment + 1),
+        );
+        [
+            between(a[0], b[0], found.fraction),
+            between(a[1], b[1], found.fraction),
+        ]
+    };
+    let rows: Vec<(usize, Found)> = if every {
+        // of each edge, the nearest place to the node
+        let mut all = found.1;
+        all.sort_by(|a, b| {
+            (a.0, a.1.edge.0).cmp(&(b.0, b.1.edge.0)).then_with(|| {
+                if a.1.before(&b.1) {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            })
+        });
+        all.dedup_by(|b, a| a.0 == b.0 && a.1.edge.0 == b.1.edge.0);
+        // of the edges that are nearest at one place, such as their shared end, the lowest id
+        let key = |row: &(usize, Found)| (row.0, geometry::place_key(&place_of(&row.1)));
+        all.sort_by(|a, b| key(a).cmp(&key(b)).then(a.1.edge.0.cmp(&b.1.edge.0)));
+        all.dedup_by(|b, a| key(a) == key(b));
+        // the nearest first for each node
+        all.sort_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                if a.1.before(&b.1) {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            })
+        });
+        all
+    } else {
+        let nearest = found.0.into_iter().enumerate();
+        nearest.filter_map(|(at, found)| Some((at, found?))).collect()
+    };
 
     let (mut node, mut edge, mut segment, mut fraction) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut x, mut y, mut z, mut distance) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for (at, found) in found.iter().enumerate() {
-        let Some(found) = found else { continue };
-        let (batch, row) = starts.at(asked[at]);
+    for (at, found) in &rows {
+        let (batch, row) = starts.at(asked[*at]);
         node.push(network.nodes[batch].ids.value(row));
         let (batch, row) = edge_starts.at(found.edge.1);
         let (a, b) = (
