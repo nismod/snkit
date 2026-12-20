@@ -13,8 +13,8 @@ use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
 use crate::{
-    components, construct, crossings, link, merge, near, nodes, overlaps, split, strict, threads, topology,
-    vertices,
+    components, construct, crossings, link, merge, near, nodes, overlaps, parallel, split, strict, threads,
+    topology, vertices,
 };
 
 /// The names of the columns that hold the topology of a network.
@@ -704,5 +704,45 @@ impl Network {
     pub fn split_edges_at_overlaps(&self, overlaps: &Table) -> Result<Network, Problems> {
         let mut problems = Problems::new("the edges cannot be split at the overlaps");
         overlaps::split_at_overlaps(self, overlaps, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Find the groups of edges that join the same two nodes along the same
+    /// path.
+    ///
+    /// Two edges have the same path if they turn at the same places, in the
+    /// same order: vertices that repeat the one before, or that lie straight
+    /// between their neighbours, do not count. If the edges have Z, every
+    /// vertex counts but those that repeat. In an undirected network an edge
+    /// drawn the other way has the same path. In a directed network the
+    /// edges must run the same way.
+    ///
+    /// The table has a row for each group of two or more edges: `edges`, a
+    /// list of their ids, lowest first. The rows are in order of the lowest
+    /// id of each group. They can be filtered and given to
+    /// [`Network::merge_parallel_edges`].
+    pub fn parallel_edges(&self) -> Table {
+        parallel::parallel_edges(self)
+    }
+
+    /// Merge each group of edges listed in `groups` into one edge, and
+    /// return the new network, or every problem with the rows of `groups`.
+    ///
+    /// `groups` has the column `edges`, a list of ids. The edges of a group
+    /// must join the same two nodes, and in a directed network run the same
+    /// way. Their lines are not compared, so edges that take different paths
+    /// between two nodes can be merged too.
+    ///
+    /// The edge of each group with the lowest id is kept, with its row, its
+    /// id and its line, and the others are removed. Each attribute is
+    /// reduced by its rule in `reducers`, in the order of the list, as
+    /// [`Network::merge_edges_through_nodes`] reduces them. Every node is
+    /// kept.
+    pub fn merge_parallel_edges(
+        &self,
+        groups: &Table,
+        reducers: &[(String, String)],
+    ) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the edges cannot be merged");
+        parallel::merge_parallel(self, groups, reducers, &mut problems).ok_or_else(|| problems.sorted())
     }
 }

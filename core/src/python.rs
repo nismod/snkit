@@ -450,6 +450,39 @@ impl PyNetwork {
         let split = py.detach(|| self.inner.split_edges_at_overlaps(&overlaps));
         problems_of(py, split, "the edges cannot be split at the overlaps")
     }
+
+    /// The groups of edges that join the same two nodes along the same path, as an Arrow C stream capsule.
+    fn parallel_edges<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py.detach(|| self.inner.parallel_edges());
+        stream(py, &table)
+    }
+
+    /// Merge each group of edges listed into one edge, reducing each attribute by the rule paired
+    /// with its name. Raises ValueError with every problem found.
+    fn merge_parallel_edges(
+        &self,
+        py: Python<'_>,
+        groups: &Bound<'_, PyAny>,
+        reducers: Vec<(String, String)>,
+    ) -> PyResult<Self> {
+        let groups = table_from(groups)?;
+        let inner = py
+            .detach(|| self.inner.merge_parallel_edges(&groups, &reducers))
+            .map_err(refused)?;
+        Ok(Self { inner })
+    }
+
+    /// Every problem that stops these groups from being merged, as an Arrow C stream capsule.
+    fn merge_parallel_edges_problems<'py>(
+        &self,
+        py: Python<'py>,
+        groups: &Bound<'py, PyAny>,
+        reducers: Vec<(String, String)>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let groups = table_from(groups)?;
+        let merged = py.detach(|| self.inner.merge_parallel_edges(&groups, &reducers));
+        problems_of(py, merged, "the edges cannot be merged")
+    }
 }
 
 /// Set how many threads operations run on. Zero is every CPU the process is allowed.

@@ -113,7 +113,8 @@ works as before.
 
 `snkit.network.match_overlaps` finds where edges are drawn exactly along one
 another, and `split_edges_at_overlaps` makes each such stretch an edge of its
-own.
+own. `match_parallel_edges` and `merge_parallel_edges` then make edges that
+join the same two nodes along the same path into one.
 
 `snkit.network.match_nearest_edge` and `link_nodes_to_edges` join nodes to the
 nearest place on an edge, on a strict network. `link_nodes_to_nearest_edge`

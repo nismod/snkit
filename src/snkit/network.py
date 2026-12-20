@@ -1684,6 +1684,125 @@ def split_edges_at_overlaps_problems(network: Network, overlaps: Any) -> Any:
     return _arrow.from_stream(core.split_edges_at_overlaps_problems(_arrow.plain_table(overlaps)))
 
 
+def match_parallel_edges(network: Network) -> Any:
+    """Find the groups of edges that join the same two nodes along the same path, as a ``pyarrow.Table``.
+
+    These are edges drawn twice. They come from sources that hold a road
+    more than once, from putting two sources together, from
+    `split_edges_at_overlaps`, and from `merge_nodes`, which can bring the
+    ends of two edges together.
+
+    Two edges have the same path if they turn at the same places in the same
+    order. Vertices that repeat the one before, or that lie straight between
+    their neighbours, do not count, so a line with more vertices along a
+    straight is the same path. If the edges have Z, every vertex counts but
+    those that repeat. In an undirected network an edge drawn the other way
+    has the same path. In a directed network the edges must run the same way.
+
+    Edges that join the same two nodes by different paths, such as the two
+    sides of a dual carriageway, are not found.
+
+    The table has a row for each group of two or more edges, in order of the
+    lowest ``id`` of each:
+
+    - ``edges``: a list of the ``id`` of each edge, lowest first.
+
+    Each row is one merge. Filter the rows, or change them, and give them to
+    `merge_parallel_edges`.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoDataFrame(
+    ...     {"source": ["a", "b", "b"]},
+    ...     geometry=[LineString([(0, 0), (2, 0)]), LineString([(2, 0), (1, 0), (0, 0)]), LineString([(2, 0), (2, 3)])],
+    ... )
+    >>> network = from_lines(lines)
+    >>> groups = match_parallel_edges(network)
+    >>> groups.to_pylist()
+    [{'edges': [0, 1]}]
+    >>> merged = merge_parallel_edges(network, groups, reducers={"source": "list"})
+    >>> merged.edges_arrow.select(["id", "source"]).to_pylist()
+    [{'id': 0, 'source': ['a', 'b']}, {'id': 2, 'source': ['b']}]
+    """
+    return _arrow.from_stream(_strict_core(network, "finding parallel edges").parallel_edges())
+
+
+def merge_parallel_edges(network: Network, groups: Any, reducers: Optional[Dict[str, str]] = None) -> Network:
+    """Merge each group of edges listed into one edge, and return the new network.
+
+    The rows are applied as given, and nothing is searched for. To merge
+    edges that are drawn twice, give the table from `match_parallel_edges`,
+    filtered or changed as needed.
+
+    The edge of each group with the lowest ``id`` is kept, with its row, its
+    ``id`` and its line. The other edges of the group are removed. Each
+    column of the edges is reduced to one value by its rule in ``reducers``,
+    in the order of the list, as `merge_edges_through_nodes` reduces them. A
+    column without a rule keeps its first value that is not null. Every node
+    is kept.
+
+    The edges of a group must join the same two nodes. Their lines are not
+    compared, so edges that take different paths between two nodes can be
+    merged by listing them, and the line of the edge with the lowest ``id``
+    is the one kept.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    groups : Arrow table or pandas.DataFrame
+        A row for each group, with the column ``edges``, a list of ``id``
+        values. Other columns are ignored.
+    reducers : dict, optional
+        The rule for a column of the edges, by its name.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, a row names an edge that does not
+        exist or one that another row names, its edges do not join the same
+        two nodes (in a directed network, in the same direction), or a rule
+        cannot be applied to its column. The message lists every problem,
+        and nothing is applied. `merge_parallel_edges_problems` gives the row
+        of each.
+    """
+    core = _strict_core(network, "merging edges")
+    return Network._strict(core.merge_parallel_edges(_arrow.plain_table(groups), _rules(reducers)))
+
+
+def merge_parallel_edges_problems(network: Network, groups: Any, reducers: Optional[Dict[str, str]] = None) -> Any:
+    """List every problem that stops `merge_parallel_edges` from merging these groups, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``groups`` or ``reducers``), ``row`` (the number of the row of the
+    groups, from zero) and ``problem``. A problem with a whole table, or with
+    a rule, has a null ``row``. The table is empty if the groups can be
+    merged.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    groups : Arrow table or pandas.DataFrame
+        The groups, as for `merge_parallel_edges`.
+    reducers : dict, optional
+        The rules, as for `merge_parallel_edges`.
+    """
+    core = _strict_core(network, "merging edges")
+    return _arrow.from_stream(core.merge_parallel_edges_problems(_arrow.plain_table(groups), _rules(reducers)))
+
+
 def label_components(network: Network, column: str = "component_id") -> Network:
     """Label the connected component of each node and edge, and return the new network.
 

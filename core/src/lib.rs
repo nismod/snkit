@@ -19,6 +19,7 @@ mod near;
 mod network;
 mod nodes;
 mod overlaps;
+mod parallel;
 mod problems;
 #[cfg(feature = "python")]
 mod python;

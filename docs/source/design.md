@@ -172,6 +172,7 @@ unless all fit. It reads the rows as given and holds no state between them.
 | Nearest edge | a node and a place on an edge | `node`, `edge`, `segment`, `fraction`, `x`, `y`, `z`, `distance` | `link_nodes_to_edges` |
 | Crossings | an edge and a place where another meets it | `edge`, `segment`, `fraction`, `x`, `y`, `z`, `crossing`, `other_edge` | `add_vertices`, then the split |
 | Overlaps | an edge and a stretch of it that another edge runs along | `edge`, `segment`, `fraction`, `x`, `y`, `end_segment`, `end_fraction`, `end_x`, `end_y`, `overlap`, `other_edge` | `split_edges_at_overlaps` |
+| Parallel edges | a group of edges that join the same two nodes along the same path | `edges` (a list) | `merge_parallel_edges` |
 
 A place along an edge is named by `segment`, the vertex its segment starts
 at, and `fraction`, how far along the segment it is. Those place a vertex
@@ -201,6 +202,14 @@ of its own on both edges. An edge that turns straight back along itself
 overlaps itself. Edges that follow nearly the same path, a little apart, are
 not overlaps: matching those needs a tolerance and a measure of likeness, and
 is later work, with snapping ends to edges.
+
+Edges are parallel if they join the same two nodes and turn at the same
+places in the same order: a vertex that lies straight between its neighbours
+does not make a different path. They come from overlaps once split, from
+sources that hold a road twice, and from merging nodes. Merging a group keeps
+its edge with the lowest ID, with its line, and reduces the attributes. The
+edit compares no lines, only ends, so a caller can list edges that go
+different ways between two nodes and have them merged too.
 
 `split_edges_at_crossings` and `split_edges_at_overlaps` take a match and do
 the adding and the splitting in one step. They split at the places they are

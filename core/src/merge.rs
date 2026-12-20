@@ -23,7 +23,7 @@ use crate::table::Table;
 const CHAINS: &str = "chains";
 
 /// A column of lists of ids.
-fn id_lists(lists: &[Vec<u64>]) -> ArrayRef {
+pub(crate) fn id_lists(lists: &[Vec<u64>]) -> ArrayRef {
     let mut ends = Vec::with_capacity(lists.len() + 1);
     ends.push(0i32);
     for list in lists {
