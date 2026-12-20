@@ -18,6 +18,7 @@ mod metric;
 mod near;
 mod network;
 mod nodes;
+mod overlaps;
 mod problems;
 #[cfg(feature = "python")]
 mod python;

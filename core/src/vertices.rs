@@ -43,37 +43,55 @@ pub(crate) fn between(from: f64, to: f64, fraction: f64) -> f64 {
 /// Read a table of vertices, which is named `of` in the problems, and check
 /// every row against the network. Returns the vertices in the order of the
 /// edges and along each line.
+/// The names of the columns that say where a vertex goes.
+pub(crate) struct Names {
+    pub segment: &'static str,
+    pub fraction: &'static str,
+    pub x: &'static str,
+    pub y: &'static str,
+    pub z: &'static str,
+}
+
+/// The names in a table of vertices.
+pub(crate) const NAMES: Names = Names {
+    segment: "segment",
+    fraction: "fraction",
+    x: "x",
+    y: "y",
+    z: "z",
+};
+
 pub(crate) fn read(
     network: &Network,
     vertices: &Table,
-    of: &'static str,
+    (of, names): (&'static str, &Names),
     problems: &mut Problems,
 ) -> Option<Vec<Asked>> {
     let edge = whole_numbers(vertices, "edge", of, false, problems);
-    let segment = whole_numbers(vertices, "segment", of, false, problems);
-    let fraction = numbers(vertices, "fraction", of, problems);
+    let segment = whole_numbers(vertices, names.segment, of, false, problems);
+    let fraction = numbers(vertices, names.fraction, of, problems);
     let has = |name: &str| vertices.schema().index_of(name).is_ok();
-    let (x, y) = match (has("x"), has("y")) {
+    let (x, y) = match (has(names.x), has(names.y)) {
         (true, true) => (
-            numbers(vertices, "x", of, problems),
-            numbers(vertices, "y", of, problems),
+            numbers(vertices, names.x, of, problems),
+            numbers(vertices, names.y, of, problems),
         ),
         (false, false) => (None, None),
         _ => {
-            problems.whole(Some(of), "'x' and 'y' must both be given, or neither");
+            problems.whole(
+                Some(of),
+                format!("'{}' and '{}' must both be given, or neither", names.x, names.y),
+            );
             (None, None)
         }
     };
     let has_z = geometry::has_z(network.edge_layout.dimension);
-    let z = if has_z && has("z") {
-        numbers(vertices, "z", of, problems)
+    let z = if has_z && has(names.z) {
+        numbers(vertices, names.z, of, problems)
     } else {
         None
     };
     let (edge, segment, fraction) = (edge?, segment?, fraction?);
-    if !problems.is_empty() {
-        return None;
-    }
 
     let edge_of = network.edge_lookup();
     let starts = Starts::new(network.edges.iter().map(|batch| batch.ids.len()));
@@ -144,7 +162,7 @@ pub(crate) fn place_of(vertex: &Asked, from: &[f64], to: &[f64], has_z: bool) ->
 ///
 /// Returns the new network, or `None` if there is any problem.
 pub(crate) fn add_vertices(network: &Network, vertices: &Table, problems: &mut Problems) -> Option<Network> {
-    let asked = read(network, vertices, VERTICES, problems)?;
+    let asked = read(network, vertices, (VERTICES, &NAMES), problems)?;
     insert(network, &asked, problems)
 }
 

@@ -1566,6 +1566,124 @@ def split_edges_at_crossings_problems(network: Network, crossings: Any) -> Any:
     return _arrow.from_stream(core.split_edges_at_crossings_problems(_arrow.plain_table(crossings)))
 
 
+def match_overlaps(network: Network) -> Any:
+    """Find where edges run along one another, as a ``pyarrow.Table``.
+
+    Use this for a road or a railway that is drawn twice, as when two sources
+    are put together or lines are drawn on top of one another.
+
+    Two edges overlap along a stretch where one is drawn exactly along the
+    other: their segments are on one line and have more than a point in
+    common. This is decided exactly, with no tolerance, on X and Y as a
+    plane. Edges that follow nearly the same path, a little apart, are not
+    found. An edge that doubles back along itself is.
+
+    The table has a row for each edge for each stretch, in the order of the
+    edges and along each line:
+
+    - ``edge``: the ``id`` of the edge.
+    - ``segment``, ``fraction``, ``x``, ``y``: where the stretch starts along
+      its line, as for `add_vertices`.
+    - ``end_segment``, ``end_fraction``, ``end_x``, ``end_y``: where it ends.
+    - ``z`` and ``end_z``, if the edges have Z: the heights at the two ends.
+    - ``overlap``: a number that the rows of one stretch share.
+    - ``other_edge``: the ``id`` of the edge it runs along.
+
+    Each end of a stretch is a vertex of one edge or the other, so no
+    coordinate is worked out.
+
+    Give the rows to `split_edges_at_overlaps`, which makes each stretch an
+    edge of its own on both edges. `match_parallel_edges` then finds the
+    edges that are drawn twice.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, or its coordinate reference system is
+        geographic and an edge has a segment that spans more than 180 degrees
+        of longitude.
+
+    Examples
+    --------
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoSeries([LineString([(0, 0), (6, 0)]), LineString([(2, 0), (4, 0), (4, 3)])])
+    >>> network = from_lines(lines)
+    >>> overlaps = match_overlaps(network)
+    >>> overlaps.select(["edge", "segment", "fraction", "end_segment", "end_fraction", "other_edge"]).to_pandas()
+       edge  segment  fraction  end_segment  end_fraction  other_edge
+    0     0        0  0.333333            0      0.666667           1
+    1     1        0  0.000000            0      1.000000           0
+    >>> split = split_edges_at_overlaps(network, overlaps)
+    >>> [line.wkt for line in split.edges.geometry]  # doctest: +NORMALIZE_WHITESPACE
+    ['LINESTRING (0 0, 2 0)', 'LINESTRING (2 0, 4 0)', 'LINESTRING (4 0, 6 0)',
+     'LINESTRING (2 0, 4 0)', 'LINESTRING (4 0, 4 3)']
+    """
+    core = _strict_core(network, "finding overlaps")
+    return _arrow.from_stream(core.overlaps(_is_geographic(core)))
+
+
+def split_edges_at_overlaps(network: Network, overlaps: Any) -> Network:
+    """Split edges at the ends of each stretch listed, and return the new network.
+
+    A vertex is added at each end of each stretch, where there is none, and
+    then every edge is split wherever it has a vertex at one of those places,
+    between its ends, as `split_edges_at_crossings` splits. Each stretch then
+    is an edge of its own on each of the two edges, between the same two
+    nodes.
+
+    Only the places listed are split at.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    overlaps : Arrow table or pandas.DataFrame
+        The table from `match_overlaps`, filtered or changed as needed. It
+        needs the columns ``edge``, ``segment``, ``fraction``,
+        ``end_segment`` and ``end_fraction``, and optionally the places
+        ``x``, ``y``, ``end_x``, ``end_y`` and, if the edges have Z, ``z``
+        and ``end_z``.
+
+    Returns
+    -------
+    Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, or a row cannot be applied, as for
+        `add_vertices`. The message lists every problem, and nothing is
+        applied. `split_edges_at_overlaps_problems` gives the row of each.
+    """
+    core = _strict_core(network, "splitting edges at overlaps")
+    return Network._strict(core.split_edges_at_overlaps(_arrow.plain_table(overlaps)))
+
+
+def split_edges_at_overlaps_problems(network: Network, overlaps: Any) -> Any:
+    """List every row that stops `split_edges_at_overlaps` from being applied, as a ``pyarrow.Table``.
+
+    The table has a row for each problem, with the columns ``table``
+    (``overlaps``), ``row`` (the number of the row of the overlaps, from
+    zero) and ``problem``. A problem with the whole table has a null ``row``.
+    The table is empty if the edges can be split.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+    overlaps : Arrow table or pandas.DataFrame
+        The overlaps, as for `split_edges_at_overlaps`.
+    """
+    core = _strict_core(network, "splitting edges at overlaps")
+    return _arrow.from_stream(core.split_edges_at_overlaps_problems(_arrow.plain_table(overlaps)))
+
+
 def label_components(network: Network, column: str = "component_id") -> Network:
     """Label the connected component of each node and edge, and return the new network.
 

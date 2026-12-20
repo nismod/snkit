@@ -422,6 +422,34 @@ impl PyNetwork {
         let split = py.detach(|| self.inner.split_edges_at_crossings(&crossings));
         problems_of(py, split, "the edges cannot be split at the crossings")
     }
+
+    /// Where edges run along one another, as an Arrow C stream capsule.
+    /// Raises ValueError if the search is refused.
+    fn overlaps<'py>(&self, py: Python<'py>, geographic: bool) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py.detach(|| self.inner.overlaps(geographic)).map_err(refused)?;
+        stream(py, &table)
+    }
+
+    /// Add a vertex at each end of each stretch listed and split the edges there.
+    /// Raises ValueError with every problem found.
+    fn split_edges_at_overlaps(&self, py: Python<'_>, overlaps: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let overlaps = table_from(overlaps)?;
+        let inner = py
+            .detach(|| self.inner.split_edges_at_overlaps(&overlaps))
+            .map_err(refused)?;
+        Ok(Self { inner })
+    }
+
+    /// Every problem that stops the edges from being split at these overlaps, as an Arrow C stream capsule.
+    fn split_edges_at_overlaps_problems<'py>(
+        &self,
+        py: Python<'py>,
+        overlaps: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let overlaps = table_from(overlaps)?;
+        let split = py.detach(|| self.inner.split_edges_at_overlaps(&overlaps));
+        problems_of(py, split, "the edges cannot be split at the overlaps")
+    }
 }
 
 /// Set how many threads operations run on. Zero is every CPU the process is allowed.

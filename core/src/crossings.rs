@@ -34,20 +34,20 @@ const MOST_CELLS: u64 = 1 << 16;
 
 /// A segment, with what is needed to try it against another.
 #[derive(Clone, Copy)]
-struct Segment {
+pub(crate) struct Segment {
     /// The position of its edge, and of the vertex it starts at along the line.
-    edge: usize,
-    at: usize,
-    a: [f64; 2],
-    b: [f64; 2],
+    pub edge: usize,
+    pub at: usize,
+    pub a: [f64; 2],
+    pub b: [f64; 2],
 }
 
 impl Segment {
-    fn low(&self) -> [f64; 2] {
+    pub fn low(&self) -> [f64; 2] {
         [self.a[0].min(self.b[0]), self.a[1].min(self.b[1])]
     }
 
-    fn high(&self) -> [f64; 2] {
+    pub fn high(&self) -> [f64; 2] {
         [self.a[0].max(self.b[0]), self.a[1].max(self.b[1])]
     }
 }
@@ -67,7 +67,7 @@ struct Needed {
 
 /// Which side of the line from `a` to `b` the point `c` is on: positive to
 /// the left, negative to the right, zero on the line.
-fn side(a: [f64; 2], b: [f64; 2], c: [f64; 2], exact: bool) -> f64 {
+pub(crate) fn side(a: [f64; 2], b: [f64; 2], c: [f64; 2], exact: bool) -> f64 {
     if exact {
         let coord = |point: [f64; 2]| Coord {
             x: point[0],
@@ -80,7 +80,7 @@ fn side(a: [f64; 2], b: [f64; 2], c: [f64; 2], exact: bool) -> f64 {
 }
 
 /// How far along the segment from `a` to `b` a point on it is, from 0 to 1.
-fn along(a: [f64; 2], b: [f64; 2], point: [f64; 2]) -> f64 {
+pub(crate) fn along(a: [f64; 2], b: [f64; 2], point: [f64; 2]) -> f64 {
     let axis = if (b[0] - a[0]).abs() >= (b[1] - a[1]).abs() {
         0
     } else {
@@ -182,13 +182,17 @@ fn meet(first: &Segment, second: &Segment, exact: bool, needed: &mut Vec<Needed>
     }
 }
 
-/// Find where edges meet without sharing a vertex. See [`Network::crossings`].
-pub(crate) fn crossings(
+/// Try every pair of segments that may have a point in common, on threads.
+/// `try_pair` records what it finds for a pair. A pair may be tried more than
+/// once, so what is recorded must be the same each time, to be kept once.
+///
+/// Returns `None` with a problem if the edges cannot be searched.
+pub(crate) fn pairs<T: Send>(
     network: &Network,
     geographic: bool,
-    exact: bool,
     problems: &mut Problems,
-) -> Option<Table> {
+    try_pair: impl Fn(&Segment, &Segment, &mut Vec<T>) + Sync,
+) -> Option<Vec<T>> {
     let views: Vec<Lines> = network
         .edges
         .iter()
@@ -319,7 +323,7 @@ pub(crate) fn crossings(
         }
     }
     // a pair that shares several cells is tried in each, and what it needs is kept once below
-    let in_cells: Vec<Needed> = cuts
+    let in_cells: Vec<T> = cuts
         .par_windows(2)
         .flat_map_iter(|cut| {
             let mut needed = Vec::new();
@@ -333,7 +337,7 @@ pub(crate) fn crossings(
                 together.extend(group.iter().map(|(_, index)| segment(*index as usize)));
                 for (at, first) in together.iter().enumerate() {
                     for second in &together[at + 1..] {
-                        meet(first, second, exact, &mut needed);
+                        try_pair(first, second, &mut needed);
                     }
                 }
             }
@@ -346,20 +350,40 @@ pub(crate) fn crossings(
         .into_par_iter()
         .filter(|index| cells_of(&segment(*index)).is_none())
         .collect();
-    let by_long: Vec<Needed> = long
+    let by_long: Vec<T> = long
         .par_iter()
         .flat_map_iter(|index| {
             let mut needed = Vec::new();
             let first = segment(*index);
             for other in (0..refs.len()).filter(|other| other != index) {
-                meet(&first, &segment(other), exact, &mut needed);
+                try_pair(&first, &segment(other), &mut needed);
             }
             needed
         })
         .collect();
 
+    Some(in_cells.into_iter().chain(by_long).collect())
+}
+
+/// Find where edges meet without sharing a vertex. See [`Network::crossings`].
+pub(crate) fn crossings(
+    network: &Network,
+    geographic: bool,
+    exact: bool,
+    problems: &mut Problems,
+) -> Option<Table> {
+    let found = pairs(network, geographic, problems, |first, second, needed| {
+        meet(first, second, exact, needed)
+    });
+    let views: Vec<Lines> = network
+        .edges
+        .iter()
+        .map(|batch| Lines::new(&batch.lines))
+        .collect();
+    let starts = Starts::new(network.edges.iter().map(|batch| batch.ids.len()));
+
     // one row for each edge at each place, in the order of the edges and along each line
-    let mut needed: Vec<Needed> = in_cells.into_iter().chain(by_long).collect();
+    let mut needed: Vec<Needed> = found?;
     let key = |row: &Needed| geometry::place_key(&row.place);
     let edge_id = |edge: usize| {
         let (batch, row) = starts.at(edge);
@@ -458,6 +482,6 @@ pub(crate) fn split_at_crossings(
     crossings: &Table,
     problems: &mut Problems,
 ) -> Option<Network> {
-    let asked = vertices::read(network, crossings, "crossings", problems)?;
+    let asked = vertices::read(network, crossings, ("crossings", &vertices::NAMES), problems)?;
     split::split_at_places(network, &asked, problems)
 }

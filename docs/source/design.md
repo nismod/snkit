@@ -171,6 +171,7 @@ unless all fit. It reads the rows as given and holds no state between them.
 | Near nodes | a group of nodes and where to put them | `nodes`, `distances` (lists), `x`, `y`, `z` | `merge_nodes` |
 | Nearest edge | a node and a place on an edge | `node`, `edge`, `segment`, `fraction`, `x`, `y`, `z`, `distance` | `link_nodes_to_edges` |
 | Crossings | an edge and a place where another meets it | `edge`, `segment`, `fraction`, `x`, `y`, `z`, `crossing`, `other_edge` | `add_vertices`, then the split |
+| Overlaps | an edge and a stretch of it that another edge runs along | `edge`, `segment`, `fraction`, `x`, `y`, `end_segment`, `end_fraction`, `end_x`, `end_y`, `overlap`, `other_edge` | `split_edges_at_overlaps` |
 
 A place along an edge is named by `segment`, the vertex its segment starts
 at, and `fraction`, how far along the segment it is. Those place a vertex
@@ -187,9 +188,24 @@ floating point, so each line bends by a last digit through it. A crossing is
 one distinct place: an existing vertex's own coordinates where the place is
 one. Three or more segments that cross at a place with no vertex give places
 a last digit apart, which merging near nodes tidies. Segments that run along
-one another are left for overlap matching. On a geographic CRS a segment
+one another are overlaps, which have a match of their own. On a geographic CRS a segment
 that spans more than 180 degrees of longitude is refused; following edges
 across the antimeridian on the sphere is future work.
+
+An overlap is a stretch where two edges are drawn exactly along one line:
+segments on one line with more than a point in common, one after another
+along both edges. It is found with the same exact test and the same search
+as a crossing. Each end of a stretch is a vertex of one edge or the other, so
+no coordinate is worked out. Splitting at the ends makes the stretch an edge
+of its own on both edges. An edge that turns straight back along itself
+overlaps itself. Edges that follow nearly the same path, a little apart, are
+not overlaps: matching those needs a tolerance and a measure of likeness, and
+is later work, with snapping ends to edges.
+
+`split_edges_at_crossings` and `split_edges_at_overlaps` take a match and do
+the adding and the splitting in one step. They split at the places they are
+given and nowhere else, so they need not search the network for the vertices
+they have just added.
 
 Two edits take no match. `add_nodes` brings points from another table into
 the network as nodes. `add_vertices` puts vertices into lines and splits

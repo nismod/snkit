@@ -13,7 +13,8 @@ use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
 use crate::{
-    components, construct, crossings, link, merge, near, nodes, split, strict, threads, topology, vertices,
+    components, construct, crossings, link, merge, near, nodes, overlaps, split, strict, threads, topology,
+    vertices,
 };
 
 /// The names of the columns that hold the topology of a network.
@@ -665,5 +666,43 @@ impl Network {
     pub fn split_edges_at_crossings(&self, crossings: &Table) -> Result<Network, Problems> {
         let mut problems = Problems::new("the edges cannot be split at the crossings");
         crossings::split_at_crossings(self, crossings, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// Find where edges run along one another.
+    ///
+    /// Two segments overlap if they are on one line and have more than a
+    /// point in common. A stretch is a run of such segments of two edges,
+    /// one after another. Whether segments overlap is decided exactly, with
+    /// no tolerance, on X and Y as a plane, so two edges overlap only where
+    /// one is drawn exactly along the other. An edge that doubles back along
+    /// itself is found too. With `geographic`, an edge with a segment that
+    /// spans more than 180 degrees of longitude is refused.
+    ///
+    /// The table has a row for each edge for each stretch: `edge`, its id;
+    /// `segment`, `fraction`, `x` and `y`, where the stretch starts along its
+    /// line; `end_segment`, `end_fraction`, `end_x` and `end_y`, where it
+    /// ends; `overlap`, a number that the rows of one stretch share; and
+    /// `other_edge`, the id of the edge it runs along. Each end is a vertex
+    /// of one edge or the other. If the edges have Z, `z` and `end_z` are
+    /// the heights of those vertices. The rows are in the order of the edges
+    /// and along each line. They can be filtered and given to
+    /// [`Network::split_edges_at_overlaps`].
+    pub fn overlaps(&self, geographic: bool) -> Result<Table, Problems> {
+        let mut problems = Problems::new("the overlaps cannot be found");
+        let found = threads::run(|| overlaps::overlaps(self, geographic, &mut problems));
+        found.ok_or_else(|| problems.sorted())
+    }
+
+    /// Add a vertex at each end of each stretch listed in `overlaps`, split
+    /// the edges there, and return the new network, or every problem with
+    /// the rows.
+    ///
+    /// Each stretch then is an edge of its own on each of the edges that run
+    /// along one another, between the same two nodes. As with
+    /// [`Network::split_edges_at_crossings`], edges are split only at the
+    /// places listed.
+    pub fn split_edges_at_overlaps(&self, overlaps: &Table) -> Result<Network, Problems> {
+        let mut problems = Problems::new("the edges cannot be split at the overlaps");
+        overlaps::split_at_overlaps(self, overlaps, &mut problems).ok_or_else(|| problems.sorted())
     }
 }

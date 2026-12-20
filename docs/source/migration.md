@@ -111,6 +111,10 @@ vertex, on a strict network, and `split_edges_at_crossings` adds a vertex at
 each and splits the edges there. `split_edges_at_intersections` still
 works as before.
 
+`snkit.network.match_overlaps` finds where edges are drawn exactly along one
+another, and `split_edges_at_overlaps` makes each such stretch an edge of its
+own.
+
 `snkit.network.match_nearest_edge` and `link_nodes_to_edges` join nodes to the
 nearest place on an edge, on a strict network. `link_nodes_to_nearest_edge`
 still works as before. The new functions take a greatest distance, and on a
