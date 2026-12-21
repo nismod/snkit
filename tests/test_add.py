@@ -115,6 +115,13 @@ def lines_and_vertices(draw):
     return lines, vertices.astype({"edge": "int64", "segment": "int64", "fraction": "float64"})
 
 
+def between(a, b, fraction):
+    """A number between two others, which is finite even if their difference is not."""
+    if math.isfinite(b - a):
+        return a + fraction * (b - a)
+    return (1 - fraction) * a + fraction * b
+
+
 def expected_line(line, asked):
     """The line with the vertices asked for, added one segment at a time."""
     coords = [list(vertex) for vertex in line.coords]
@@ -128,7 +135,7 @@ def expected_line(line, asked):
             elif row["fraction"] in (0.0, 1.0):
                 vertex = start if row["fraction"] == 0.0 else end
             else:
-                vertex = [a + row["fraction"] * (b - a) for a, b in zip(start, end)]
+                vertex = [between(a, b, row["fraction"]) for a, b in zip(start, end)]
             if vertex != result[-1] and vertex != end:
                 result.append(vertex)
     return result + [coords[-1]]
@@ -147,6 +154,17 @@ def test_vertices_are_added_in_order_and_nothing_else_changes(given_tables):
     for edge, (was, now) in enumerate(zip(network.edges.geometry, all_coordinates(added.edges.geometry))):
         assert now == expected_line(was, [row for row in asked if row["edge"] == edge])
     assert add_vertices_problems(network, vertices).num_rows == 0
+
+
+def test_a_vertex_between_the_largest_numbers_is_finite():
+    # the difference of these two numbers is too large to be a number
+    lines = geopandas.GeoSeries([LineString([(0, 2e304), (0, -1.7e308)])])
+    network = from_lines(lines)
+    vertices = pandas.DataFrame({"edge": [0], "segment": [0], "fraction": [0.25]})
+    added = add_vertices(network, vertices)
+    snkit.Network(added.nodes_arrow, added.edges_arrow).to_strict()
+    middle = added.edges.geometry[0].coords[1]
+    assert middle[1] == pytest.approx(0.75 * 2e304 + 0.25 * -1.7e308)
 
 
 def test_two_edges_given_one_point_can_be_split_where_they_cross():

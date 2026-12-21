@@ -35,8 +35,11 @@ pub(crate) fn between(from: f64, to: f64, fraction: f64) -> f64 {
         from
     } else if fraction == 1.0 {
         to
-    } else {
+    } else if (to - from).is_finite() {
         from + fraction * (to - from)
+    } else {
+        // the numbers are too far apart for their difference to be a number
+        (1.0 - fraction) * from + fraction * to
     }
 }
 
