@@ -1954,6 +1954,67 @@ def merge_parallel_edges_problems(network: Network, groups: Any, reducers: Optio
     return _arrow.from_stream(core.merge_parallel_edges_problems(_arrow.plain_table(groups), _rules(reducers)))
 
 
+def _ellipsoid(core: _core.Network) -> Optional[Tuple[float, float]]:
+    """The equatorial radius and flattening of a strict network's ellipsoid, if its coordinates are geographic."""
+    crs = core.crs
+    if crs is None:
+        return None
+    found = pyproj.CRS.from_user_input(json.loads(crs))
+    if not found.is_geographic or found.ellipsoid is None:
+        return None
+    inverse = found.ellipsoid.inverse_flattening
+    # a sphere has no inverse flattening
+    return float(found.ellipsoid.semi_major_metre), (1.0 / inverse if inverse else 0.0)
+
+
+def edge_lengths(network: Network) -> Any:
+    """Measure the length of each edge, as a ``pyarrow.Array`` in the order of the edges.
+
+    If the coordinate reference system is geographic, lengths are in metres,
+    measured on its ellipsoid: the length of an edge is the sum of the
+    shortest paths over the ellipsoid between its vertices, one after
+    another. This is what ``pyproj.Geod.line_length`` gives. Otherwise, or
+    if there is no coordinate reference system, lengths are planar, in the
+    units of the coordinates. Z is not part of a length.
+
+    The lengths are returned and not kept in the network, because an edit
+    would make them wrong: the pieces of an edge that is split each have the
+    columns of the edge, and so would each have its whole length. Measure
+    when the network is as wanted, and keep the lengths with `assign_edges`:
+
+    >>> from shapely.geometry import LineString
+    >>> lines = geopandas.GeoSeries([LineString([(0, 0), (3, 4)]), LineString([(3, 4), (3, 6), (4, 6)])])
+    >>> network = from_lines(lines)
+    >>> edge_lengths(network).to_pylist()
+    [5.0, 3.0]
+    >>> network = network.assign_edges(length=edge_lengths(network))
+
+    On a geographic coordinate reference system the lengths are in metres:
+
+    >>> degree = geopandas.GeoSeries([LineString([(0, 0), (1, 0)])], crs="EPSG:4326")
+    >>> round(edge_lengths(from_lines(degree))[0].as_py(), 2)
+    111319.49
+
+    This measure is not the one that `match_near_nodes` and
+    `match_nearest_edge` use for their distances, which is over a sphere and
+    within about 0.5% of it.
+
+    Parameters
+    ----------
+    network : Network
+        A strict network.
+
+    Raises
+    ------
+    ValueError
+        If the network is not strict, or its coordinate reference system is
+        geographic and a vertex has a latitude outside -90 to 90.
+    """
+    core = _strict_core(network, "measuring edges")
+    lengths = _arrow.from_stream(core.edge_lengths(_ellipsoid(core)))
+    return lengths["length"].combine_chunks()
+
+
 def label_components(network: Network, column: str = "component_id") -> Network:
     """Label the connected component of each node and edge, and return the new network.
 

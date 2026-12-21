@@ -21,6 +21,7 @@ pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"], option
 geoarrow-array = { version = "0.10", default-features = false }
 rayon = "1"
 robust = "1"
+geographiclib-rs = "0.2"
 
 [features]
 default = []

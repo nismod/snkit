@@ -515,6 +515,20 @@ impl PyNetwork {
         let merged = py.detach(|| self.inner.merge_parallel_edges(&groups, &reducers));
         problems_of(py, merged, "the edges cannot be merged")
     }
+
+    /// The length of each edge, as an Arrow C stream capsule with one column, `length`.
+    /// `ellipsoid` is the equatorial radius and flattening to measure on, or None for planar lengths.
+    #[pyo3(signature = (ellipsoid=None))]
+    fn edge_lengths<'py>(
+        &self,
+        py: Python<'py>,
+        ellipsoid: Option<(f64, f64)>,
+    ) -> PyResult<Bound<'py, PyCapsule>> {
+        let table = py
+            .detach(|| self.inner.edge_lengths(ellipsoid))
+            .map_err(refused)?;
+        stream(py, &table)
+    }
 }
 
 /// Set how many threads operations run on. Zero is every CPU the process is allowed.

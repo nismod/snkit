@@ -133,6 +133,10 @@ nearest place on an edge, on a strict network. `link_nodes_to_nearest_edge`
 still works as before. The new functions take a greatest distance, and on a
 geographic coordinate reference system it is in metres.
 
+`snkit.network.edge_lengths` measures each edge of a strict network, in metres
+on the ellipsoid where the coordinate reference system is geographic. It
+returns the lengths, to keep with `network.assign_edges(length=...)`.
+
 ## Changes to functions from snkit 1
 
 - `add_endpoints` and `get_endpoints` give the new nodes the coordinate

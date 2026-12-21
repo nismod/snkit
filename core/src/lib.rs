@@ -13,6 +13,7 @@ mod crossings;
 pub mod geometry;
 mod graph;
 mod index;
+mod lengths;
 mod link;
 mod merge;
 mod metric;

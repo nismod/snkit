@@ -13,8 +13,8 @@ use crate::index::{Index, Lookup};
 use crate::problems::Problems;
 use crate::table::Table;
 use crate::{
-    assign, components, construct, crossings, link, merge, near, nodes, overlaps, parallel, split, strict,
-    threads, topology, vertices,
+    assign, components, construct, crossings, lengths, link, merge, near, nodes, overlaps, parallel, split,
+    strict, threads, topology, vertices,
 };
 
 /// The names of the columns that hold the topology of a network.
@@ -783,5 +783,26 @@ impl Network {
     ) -> Result<Network, Problems> {
         let mut problems = Problems::new("the edges cannot be merged");
         parallel::merge_parallel(self, groups, reducers, &mut problems).ok_or_else(|| problems.sorted())
+    }
+
+    /// The length of each edge, as a table of one column, `length`, with a
+    /// row for each edge in their order.
+    ///
+    /// Without `ellipsoid`, length is planar, in the units of the
+    /// coordinates. With it, the coordinates are longitude and latitude in
+    /// degrees, and the length of an edge is the sum, in metres, of the
+    /// shortest paths over the ellipsoid between its vertices one after
+    /// another. `ellipsoid` is the equatorial radius in metres and the
+    /// flattening. Z is not part of a length.
+    ///
+    /// This is a different measure from the one that tolerances and
+    /// searches use, which is over a sphere and within about 0.5% of it.
+    ///
+    /// The edges are refused, with the row of each, if `ellipsoid` is given
+    /// and a vertex has a latitude outside -90 to 90.
+    pub fn edge_lengths(&self, ellipsoid: Option<(f64, f64)>) -> Result<Table, Problems> {
+        let mut problems = Problems::new("the edges cannot be measured");
+        let found = threads::run(|| lengths::edge_lengths(self, ellipsoid, &mut problems));
+        found.ok_or_else(|| problems.sorted())
     }
 }

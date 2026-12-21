@@ -324,9 +324,16 @@ The CRS decides how distance is measured:
 One metric applies throughout a network, to tolerances, search radii, lengths
 and measures along an edge. A measure that a matcher reports is therefore the
 measure that an edit uses. The spherical distance is within about 0.5% of the
-WGS 84 ellipsoid, which is ample for a tolerance. An ellipsoidal length can
-be added as a separate measure if a use needs it. The cost of geodesic
-distance is to be measured in the benchmarks.
+WGS 84 ellipsoid, which is ample for a tolerance.
+
+The length of an edge is a separate measure, because lengths are reported and
+compared, and half a per cent shows. On a geographic CRS `edge_lengths`
+measures on the ellipsoid of the CRS: the sum of the shortest paths between
+the vertices of the edge, as pyproj measures a line. It returns the lengths
+and keeps none in the network, since an edit would make a stored length
+wrong: each piece of a split edge has the columns of the edge. Length is
+horizontal, and Z is not part of it. Measuring 44 million segments on the
+ellipsoid takes 14 seconds on one thread.
 
 On a geographic CRS, the segment between two vertices is the straight line
 between them in longitude and latitude. Crossing tests, tests of whether a
